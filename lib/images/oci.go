@@ -22,6 +22,36 @@ import (
 	"github.com/opencontainers/umoci/oci/layer"
 )
 
+// dockerHubMirrorEnv 是实验室/受限网络下的 Docker Hub 镜像站覆盖：
+// 设置后，所有 docker.io / index.docker.io 引用会被重写到该镜像站。
+// 该补丁仅影响网络访问，不改变存储中的规范化镜像名。
+const dockerHubMirrorEnv = "HYPEMAN_DOCKER_HUB_MIRROR"
+
+func rewriteDockerHubMirror(imageRef string) string {
+	mirror := strings.TrimSpace(os.Getenv(dockerHubMirrorEnv))
+	if mirror == "" {
+		return imageRef
+	}
+	ref, err := name.ParseReference(imageRef)
+	if err != nil {
+		return imageRef
+	}
+	reg := ref.Context().RegistryStr()
+	if reg != name.DefaultRegistry && reg != "docker.io" {
+		return imageRef
+	}
+	mirror = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(mirror, "https://"), "http://"), "/")
+	repo := ref.Context().RepositoryStr()
+	switch r := ref.(type) {
+	case name.Tag:
+		return fmt.Sprintf("%s/%s:%s", mirror, repo, r.TagStr())
+	case name.Digest:
+		return fmt.Sprintf("%s/%s@%s", mirror, repo, r.DigestStr())
+	default:
+		return fmt.Sprintf("%s/%s", mirror, repo)
+	}
+}
+
 // ociClient handles OCI image operations without requiring Docker daemon
 type ociClient struct {
 	cacheDir string
@@ -98,7 +128,7 @@ func (c *ociClient) inspectManifestWithPlatform(ctx context.Context, imageRef st
 }
 
 func (c *ociClient) inspectManifestWithPlatformAuth(ctx context.Context, imageRef string, platform gcr.Platform, credentials *authn.AuthConfig) (string, error) {
-	ref, err := name.ParseReference(imageRef)
+	ref, err := name.ParseReference(rewriteDockerHubMirror(imageRef))
 	if err != nil {
 		return "", fmt.Errorf("parse image reference: %w", err)
 	}
@@ -149,7 +179,7 @@ func (c *ociClient) inspectDigestPlatform(ctx context.Context, imageRef string, 
 }
 
 func (c *ociClient) inspectDigestPlatformAuth(ctx context.Context, imageRef string, requested gcr.Platform, credentials *authn.AuthConfig) (Platform, string, error) {
-	ref, err := name.ParseReference(imageRef)
+	ref, err := name.ParseReference(rewriteDockerHubMirror(imageRef))
 	if err != nil {
 		return Platform{}, "", fmt.Errorf("parse image reference: %w", err)
 	}
@@ -294,7 +324,7 @@ func (c *ociClient) pullToOCILayoutWithPlatform(ctx context.Context, imageRef, l
 }
 
 func (c *ociClient) pullToOCILayoutWithPlatformAuth(ctx context.Context, imageRef, layoutTag string, platform gcr.Platform, credentials *authn.AuthConfig) error {
-	ref, err := name.ParseReference(imageRef)
+	ref, err := name.ParseReference(rewriteDockerHubMirror(imageRef))
 	if err != nil {
 		return fmt.Errorf("parse image reference: %w", err)
 	}
