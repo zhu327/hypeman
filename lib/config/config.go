@@ -8,6 +8,8 @@
 package config
 
 import (
+	"os"
+
 	apiConfig "github.com/kernel/hypeman/cmd/api/config"
 )
 
@@ -15,8 +17,12 @@ import (
 // lib/network.NewManager 等构造器时类型完全一致。
 type Config = apiConfig.Config
 
-// Load 读取配置；CONFIG_PATH 为空时使用平台默认路径。
+// Load 读取配置；configPath 为空时优先使用 CONFIG_PATH 环境变量，
+// 仍为空时使用平台默认路径（与 hypeman cmd/api 的行为一致）。
 func Load(configPath string) (*Config, error) {
+	if configPath == "" {
+		configPath = os.Getenv("CONFIG_PATH")
+	}
 	return apiConfig.Load(configPath)
 }
 
