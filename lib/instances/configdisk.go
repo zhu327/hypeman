@@ -71,6 +71,10 @@ func (m *manager) buildGuestConfig(ctx context.Context, inst *Instance, imageInf
 		cfg.Workdir = "/"
 	}
 
+	// Delivery-gated startup policy (paths only; secret values travel over
+	// the vsock guest channel, never through Env or the config disk).
+	cfg.SecretDelivery = inst.SecretDelivery
+
 	// Network configuration
 	if inst.NetworkEnabled && netConfig != nil {
 		cfg.NetworkEnabled = true

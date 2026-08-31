@@ -10,6 +10,7 @@ import (
 	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
 	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/kernel/hypeman/lib/tags"
+	"github.com/kernel/hypeman/lib/vmconfig"
 )
 
 // State represents the instance state
@@ -115,8 +116,9 @@ type StoredMetadata struct {
 
 	// Timestamps (stored for historical tracking)
 	CreatedAt time.Time
-	ExpiresAt *time.Time // Absolute expiration time; nil disables expiration
-	StartedAt *time.Time // Boot epoch start time (set on create/start; preserved across standby restore)
+	ExpiresAt       *time.Time              // Absolute expiration time; nil disables expiration
+	SecretDelivery *vmconfig.SecretDelivery // Delivery-gated startup policy (paths only)
+	StartedAt      *time.Time              // Boot epoch start time (set on create/start; preserved across standby restore)
 	StoppedAt *time.Time // Last time VM was stopped
 
 	// Boot progress markers (derived from guest serial log sentinels and persisted)
@@ -277,6 +279,7 @@ type CreateInstanceRequest struct {
 	RestartPolicy            *restartpolicy.Policy       // Optional whole-instance restart policy
 	TTL                      *time.Duration              // Optional lifetime from creation; zero disables expiration
 	ExpiresAt                *time.Time                  // Optional absolute expiration time; mutually exclusive with TTL
+	SecretDelivery           *vmconfig.SecretDelivery    // Optional delivery-gated startup policy (paths only; values travel over the guest channel)
 	AllowSystemVolumeMounts  bool                        // Internal only: permits attaching reserved system volumes. Never populated from API requests.
 	SystemVolumeMountPaths   []string                    // Internal only: exact system paths reserved volumes may mount at.
 }

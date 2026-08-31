@@ -36,6 +36,32 @@ type Config struct {
 
 	// Optional egress MITM proxy configuration.
 	EgressProxy *EgressProxyConfig `json:"egress_proxy,omitempty"`
+
+	// SecretDelivery configures delivery-gated startup (see SecretDelivery).
+	// When set, init mounts a tmpfs at Dir before starting the guest agent,
+	// holds the entrypoint until MarkerFile appears inside it, and optionally
+	// exports delivered files as entrypoint environment variables. File
+	// contents are delivered out-of-band over the vsock guest channel and
+	// never appear in instance metadata, Env, or the config disk.
+	SecretDelivery *SecretDelivery `json:"secret_delivery,omitempty"`
+}
+
+// SecretDelivery is the delivery-gate policy for secrets. It carries only
+// paths and timing; secret values travel over the guest channel.
+type SecretDelivery struct {
+	// Dir is the guest directory (mounted as tmpfs, mode 0700) that receives
+	// the secret files. Required.
+	Dir string `json:"dir"`
+	// MarkerFile is the absolute path whose appearance releases the gate and
+	// starts the entrypoint. Must be inside Dir. Required.
+	MarkerFile string `json:"marker_file"`
+	// ExportAsEnv exports each regular file in Dir (name = env key, content =
+	// value) to the entrypoint environment. Files are consumed (unlinked)
+	// after reading either way.
+	ExportAsEnv bool `json:"export_as_env,omitempty"`
+	// TimeoutSeconds bounds the gate wait; 0 means 60. On timeout the VM powers
+	// off without starting the entrypoint (fail closed).
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 // VolumeMount represents a volume mount configuration.

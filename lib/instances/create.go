@@ -369,6 +369,7 @@ func (m *manager) createInstance(
 		Credentials:              cloneCredentialPolicies(req.Credentials),
 		CreatedAt:                createdAt,
 		ExpiresAt:                expiresAt,
+		SecretDelivery:          cloneSecretDelivery(req.SecretDelivery),
 		StartedAt:                nil,
 		StoppedAt:                nil,
 		ProgramStartedAt:         nil,

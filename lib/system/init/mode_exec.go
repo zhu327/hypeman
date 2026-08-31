@@ -52,6 +52,18 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 	os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	os.Setenv("HOME", "/root")
 
+	// Mount the secret tmpfs BEFORE starting the guest agent: the agent
+	// writes delivered files over vsock, and a later mount would shadow those
+	// writes on the overlay disk (delivery would silently never release).
+	if cfg.SecretDelivery != nil {
+		if err := mountSecretDir(cfg.SecretDelivery.Dir); err != nil {
+			log.Error("hypeman-init:secret-gate", "secret dir mount failed", err)
+			log.Info("hypeman-init:entrypoint", formatExitSentinel(secretGateExitCode, fmt.Sprintf("secret dir mount failed: %v", err)))
+			syscall.Sync()
+			syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+		}
+	}
+
 	// Start guest-agent in background (skip if guest-agent was not copied)
 	// Pass environment variables so they're available via hypeman exec
 	knownChildren := newKnownChildPIDs()
@@ -107,6 +119,21 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 		_ = readyPipeReader.Close()
 	}
 
+	// Delivery gate: hold the entrypoint until the host has written the
+	// secret files and the release marker over the guest channel. Timeouts
+	// power off the VM without starting the entrypoint (fail closed).
+	var secretEnv map[string]string
+	if cfg.SecretDelivery != nil {
+		consumed, err := gateOnSecretDelivery(cfg.SecretDelivery)
+		if err != nil {
+			log.Error("hypeman-init:secret-gate", "secret delivery gate failed", err)
+			log.Info("hypeman-init:entrypoint", formatExitSentinel(secretGateExitCode, fmt.Sprintf("secret delivery gate failed: %v", err)))
+			syscall.Sync()
+			syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+		}
+		secretEnv = consumed
+	}
+
 	// Build the entrypoint command
 	workdir := cfg.Workdir
 	if workdir == "" {
@@ -132,8 +159,9 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 	appCmd.Stdout = os.Stdout
 	appCmd.Stderr = os.Stderr
 
-	// Set up environment for the app
-	appCmd.Env = buildEnv(cfg.Env)
+	// Set up environment for the app. Secret env (consumed from the delivery
+	// gate) is appended last so it takes precedence over colliding cfg keys.
+	appCmd.Env = append(buildEnv(cfg.Env), secretEnvPairs(secretEnv)...)
 
 	if err := appCmd.Start(); err != nil {
 		log.Error("hypeman-init:entrypoint", "failed to start entrypoint", err)
