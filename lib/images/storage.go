@@ -259,6 +259,9 @@ func listAllMetadata(p *paths.Paths) ([]*imageMetadata, error) {
 		if err != nil {
 			return nil // Skip errors
 		}
+		if info.IsDir() && path == filepath.Join(imagesDir, ".quarantine") {
+			return filepath.SkipDir
+		}
 
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:

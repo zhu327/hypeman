@@ -823,9 +823,13 @@ func (m *manager) updateSnapshotCompressionMetadata(snapshotID, state, compressi
 	rec.Snapshot.UncompressedSizeBytes = uncompressedSize
 
 	if state == snapshotstore.SnapshotCompressionStateCompressed {
-		sizeBytes, sizeErr := snapshotstore.DirectoryFileSize(m.paths.SnapshotGuestDir(snapshotID))
+		guestDir := m.paths.SnapshotGuestDir(snapshotID)
+		sizeBytes, sizeErr := snapshotstore.DirectoryFileSize(guestDir)
 		if sizeErr == nil {
 			rec.Snapshot.SizeBytes = sizeBytes
+		}
+		if digest, digestErr := snapshotArtifactSHA256(guestDir); digestErr == nil {
+			rec.Snapshot.ArtifactSHA256 = digest
 		}
 	}
 	return m.saveSnapshotRecord(rec)

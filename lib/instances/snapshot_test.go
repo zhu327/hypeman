@@ -386,6 +386,13 @@ func TestForkSnapshotFromCompressedSourceCopiesRawMemory(t *testing.T) {
 		Level:     intPtr(1),
 	})
 	require.NoError(t, err)
+	// This test mutates the artifact outside the normal compression job, whose
+	// completion path refreshes the immutable digest. Mirror that publication.
+	rec, err := mgr.loadSnapshotRecord(snap.Id)
+	require.NoError(t, err)
+	rec.Snapshot.ArtifactSHA256, err = snapshotArtifactSHA256(snapshotDir)
+	require.NoError(t, err)
+	require.NoError(t, mgr.saveSnapshotRecord(rec))
 
 	forked, err := mgr.ForkSnapshot(ctx, snap.Id, ForkSnapshotRequest{
 		Name:        "snapshot-fork-compressed",

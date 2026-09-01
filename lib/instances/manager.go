@@ -2,6 +2,7 @@ package instances
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -468,7 +469,15 @@ func (m *manager) ListSnapshots(ctx context.Context, filter *ListSnapshotsFilter
 }
 
 func (m *manager) GetSnapshot(ctx context.Context, snapshotID string) (*Snapshot, error) {
-	return m.getSnapshot(ctx, snapshotID)
+	rec, err := m.loadSnapshotRecord(snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.verifySnapshotArtifact(rec); err != nil {
+		return nil, err
+	}
+	out := rec.Snapshot
+	return &out, nil
 }
 
 func (m *manager) CreateSnapshot(ctx context.Context, id string, req CreateSnapshotRequest) (*Snapshot, error) {
@@ -819,14 +828,95 @@ func (m *manager) RotateLogs(ctx context.Context, maxBytes int64, maxFiles int) 
 	return lastErr
 }
 
-// AttachVolume attaches a volume to an instance (not yet implemented)
-func (m *manager) AttachVolume(ctx context.Context, id string, volumeId string, req AttachVolumeRequest) (*Instance, error) {
-	return nil, fmt.Errorf("attach volume not yet implemented")
+// AttachVolume attaches a volume to a stopped instance. Dynamic means the
+// instance already exists; the next start observes the updated disk plan.
+func (m *manager) AttachVolume(ctx context.Context, id string, volumeID string, req AttachVolumeRequest) (*Instance, error) {
+	lock := m.getInstanceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	meta, err := m.loadMetadata(id)
+	if err != nil {
+		return nil, err
+	}
+	inst := m.toInstance(ctx, meta)
+	if inst.State != StateStopped {
+		return nil, fmt.Errorf("%w: volume attach requires stopped instance", ErrInvalidState)
+	}
+	attachment := VolumeAttachment{VolumeID: volumeID, MountPath: req.MountPath, Readonly: req.Readonly, Overlay: req.Overlay, OverlaySize: req.OverlaySize}
+	attachments := append(append([]VolumeAttachment(nil), meta.Volumes...), attachment)
+	if err := validateVolumeAttachments(attachments, false); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	if _, err := m.volumeManager.GetVolume(ctx, volumeID); err != nil {
+		return nil, err
+	}
+	if err := m.volumeManager.AttachVolume(ctx, volumeID, volumes.AttachVolumeRequest{InstanceID: id, MountPath: req.MountPath, Readonly: req.Readonly}); err != nil {
+		return nil, err
+	}
+	rollback := true
+	defer func() {
+		if rollback {
+			_ = m.volumeManager.DetachVolume(context.WithoutCancel(ctx), volumeID, id)
+			if req.Overlay {
+				_ = os.Remove(m.paths.InstanceVolumeOverlay(id, volumeID))
+			}
+		}
+	}()
+	if req.Overlay {
+		if err := m.createVolumeOverlayDisk(id, volumeID, req.OverlaySize); err != nil {
+			return nil, err
+		}
+	}
+	meta.Volumes = attachments
+	if err := m.saveMetadata(meta); err != nil {
+		return nil, err
+	}
+	rollback = false
+	return m.getInstance(ctx, id)
 }
 
-// DetachVolume detaches a volume from an instance (not yet implemented)
-func (m *manager) DetachVolume(ctx context.Context, id string, volumeId string) (*Instance, error) {
-	return nil, fmt.Errorf("detach volume not yet implemented")
+// DetachVolume detaches a volume from a stopped instance.
+func (m *manager) DetachVolume(ctx context.Context, id string, volumeID string) (*Instance, error) {
+	lock := m.getInstanceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	meta, err := m.loadMetadata(id)
+	if err != nil {
+		return nil, err
+	}
+	inst := m.toInstance(ctx, meta)
+	if inst.State != StateStopped {
+		return nil, fmt.Errorf("%w: volume detach requires stopped instance", ErrInvalidState)
+	}
+	found := false
+	var original VolumeAttachment
+	next := make([]VolumeAttachment, 0, len(meta.Volumes))
+	for _, attachment := range meta.Volumes {
+		if attachment.VolumeID == volumeID {
+			found = true
+			original = attachment
+			continue
+		}
+		next = append(next, attachment)
+	}
+	if !found {
+		return &inst, nil
+	}
+	if err := m.volumeManager.DetachVolume(ctx, volumeID, id); err != nil {
+		return nil, err
+	}
+	meta.Volumes = next
+	if err := m.saveMetadata(meta); err != nil {
+		// Metadata still describes the original attachment. Restore the volume
+		// manager's side so a failed detach cannot leave the two durable records
+		// disagreeing (and a caller can safely restart the source instance).
+		reattachErr := m.volumeManager.AttachVolume(context.WithoutCancel(ctx), volumeID, volumes.AttachVolumeRequest{
+			InstanceID: id, MountPath: original.MountPath, Readonly: original.Readonly,
+		})
+		return nil, errors.Join(err, reattachErr)
+	}
+	_ = os.Remove(m.paths.InstanceVolumeOverlay(id, volumeID))
+	return m.getInstance(ctx, id)
 }
 
 // ListRunningInstancesInfo returns info needed for utilization metrics collection.

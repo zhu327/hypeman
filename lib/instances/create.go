@@ -17,6 +17,7 @@ import (
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/paths"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/tags"
 	"github.com/kernel/hypeman/lib/volumes"
@@ -171,7 +172,18 @@ func (m *manager) createInstance(
 	}
 
 	// 3. Generate instance ID (CUID2 for secure, collision-resistant IDs)
-	id := cuid2.Generate()
+	id := req.ID
+	if id == "" {
+		id = cuid2.Generate()
+	}
+	if err := paths.ValidatePathComponent(id); err != nil {
+		return nil, fmt.Errorf("%w: invalid instance id: %v", ErrInvalidRequest, err)
+	}
+	if _, err := m.loadMetadata(id); err == nil {
+		return nil, fmt.Errorf("%w: instance id %q already exists", ErrAlreadyExists, id)
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
 	ctx = enrichInstancesTrace(ctx, attribute.String("instance_id", id))
 	log.DebugContext(ctx, "generated instance ID", "instance_id", id)
 
@@ -369,7 +381,7 @@ func (m *manager) createInstance(
 		Credentials:              cloneCredentialPolicies(req.Credentials),
 		CreatedAt:                createdAt,
 		ExpiresAt:                expiresAt,
-		SecretDelivery:          cloneSecretDelivery(req.SecretDelivery),
+		SecretDelivery:           cloneSecretDelivery(req.SecretDelivery),
 		StartedAt:                nil,
 		StoppedAt:                nil,
 		ProgramStartedAt:         nil,

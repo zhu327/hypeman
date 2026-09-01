@@ -15,7 +15,7 @@ func ResolveTargetState(kind SnapshotKind, requested string) (string, error) {
 		switch kind {
 		case SnapshotKindStandby:
 			return StateRunning, nil
-		case SnapshotKindStopped:
+		case SnapshotKindStopped, SnapshotKindFilesystem:
 			return StateStopped, nil
 		default:
 			return "", fmt.Errorf("unsupported snapshot kind %q", kind)
@@ -27,7 +27,7 @@ func ResolveTargetState(kind SnapshotKind, requested string) (string, error) {
 		if requested == StateRunning || requested == StateStandby || requested == StateStopped {
 			return requested, nil
 		}
-	case SnapshotKindStopped:
+	case SnapshotKindStopped, SnapshotKindFilesystem:
 		if requested == StateStopped || requested == StateRunning {
 			return requested, nil
 		}

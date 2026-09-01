@@ -11,6 +11,7 @@ import (
 	"time"
 
 	pb "github.com/kernel/hypeman/lib/guest"
+	"golang.org/x/sys/unix"
 )
 
 // CopyToGuest handles copying files to the guest filesystem
@@ -34,17 +35,10 @@ func (s *guestServer) CopyToGuest(stream pb.GuestService_CopyToGuestServer) erro
 	log.Printf("[guest-agent] copy-to-guest: path=%s mode=%o is_dir=%v size=%d",
 		start.Path, start.Mode, start.IsDir, start.Size)
 
-	// Handle directory creation
+	// Handle directory creation with the same no-symlink component walk used
+	// for files. Existing directories are accepted, symlinks are not.
 	if start.IsDir {
-		// Check if destination exists and is a file
-		if info, err := os.Stat(start.Path); err == nil && !info.IsDir() {
-			return stream.SendAndClose(&pb.CopyToGuestResponse{
-				Success: false,
-				Error:   fmt.Sprintf("cannot create directory: %s is a file", start.Path),
-			})
-		}
-
-		if err := os.MkdirAll(start.Path, fs.FileMode(start.Mode)); err != nil {
+		if err := ensureGuestDir(start.Path, fs.FileMode(start.Mode)); err != nil {
 			return stream.SendAndClose(&pb.CopyToGuestResponse{
 				Success: false,
 				Error:   fmt.Sprintf("create directory: %v", err),
@@ -72,40 +66,26 @@ func (s *guestServer) CopyToGuest(stream pb.GuestService_CopyToGuestServer) erro
 		})
 	}
 
-	// Create parent directories if needed
-	dir := filepath.Dir(start.Path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return stream.SendAndClose(&pb.CopyToGuestResponse{
-			Success: false,
-			Error:   fmt.Sprintf("create parent directory: %v", err),
-		})
-	}
-
-	// Check if destination exists and is a directory
-	if info, err := os.Stat(start.Path); err == nil && info.IsDir() {
-		return stream.SendAndClose(&pb.CopyToGuestResponse{
-			Success: false,
-			Error:   fmt.Sprintf("cannot copy file: %s is a directory", start.Path),
-		})
-	}
-
-	// Create file
-	file, err := os.OpenFile(start.Path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fs.FileMode(start.Mode))
+	// Write beside the destination and publish only after an explicit end frame.
+	// A disconnect or write/metadata failure removes the temporary file without
+	// truncating or replacing an existing destination.
+	file, commit, cleanup, err := openAtomicGuestFile(start.Path, fs.FileMode(start.Mode))
 	if err != nil {
 		return stream.SendAndClose(&pb.CopyToGuestResponse{
 			Success: false,
 			Error:   fmt.Sprintf("create file: %v", err),
 		})
 	}
-	defer file.Close()
+	defer cleanup()
 
 	var bytesWritten int64
+	complete := false
 
-	// Receive data chunks
+	// Receive data chunks. EOF without the end marker is an interrupted upload.
 	for {
 		req, err := stream.Recv()
 		if err == io.EOF {
-			break
+			return fmt.Errorf("copy stream ended before completion")
 		}
 		if err != nil {
 			return stream.SendAndClose(&pb.CopyToGuestResponse{
@@ -126,25 +106,36 @@ func (s *guestServer) CopyToGuest(stream pb.GuestService_CopyToGuestServer) erro
 		}
 
 		if req.GetEnd() != nil {
+			complete = true
 			break
 		}
 	}
+	if !complete {
+		return fmt.Errorf("copy stream ended before completion")
+	}
 
-	// Set modification time if provided
+	// Apply metadata to the already-open inode; path-based calls could be raced
+	// into following a replacement symlink after the secure open.
 	if start.Mtime > 0 {
 		mtime := time.Unix(start.Mtime, 0)
-		os.Chtimes(start.Path, mtime, mtime)
+		tv := []unix.Timeval{unix.NsecToTimeval(mtime.UnixNano()), unix.NsecToTimeval(mtime.UnixNano())}
+		if err := unix.Futimes(int(file.Fd()), tv); err != nil {
+			return stream.SendAndClose(&pb.CopyToGuestResponse{Success: false, Error: fmt.Sprintf("set modification time: %v", err)})
+		}
 	}
 
 	// Set ownership if provided (archive mode)
 	// Only chown when both UID and GID are explicitly set (non-zero)
 	// to avoid accidentally setting one to root (0) when only the other is specified
 	if start.Uid > 0 && start.Gid > 0 {
-		if err := os.Chown(start.Path, int(start.Uid), int(start.Gid)); err != nil {
+		if err := file.Chown(int(start.Uid), int(start.Gid)); err != nil {
 			log.Printf("[guest-agent] warning: failed to set ownership on %s: %v", start.Path, err)
 		}
 	}
 
+	if err := commit(); err != nil {
+		return stream.SendAndClose(&pb.CopyToGuestResponse{Success: false, Error: err.Error()})
+	}
 	log.Printf("[guest-agent] copy-to-guest complete: %d bytes written to %s", bytesWritten, start.Path)
 
 	return stream.SendAndClose(&pb.CopyToGuestResponse{
@@ -157,14 +148,12 @@ func (s *guestServer) CopyToGuest(stream pb.GuestService_CopyToGuestServer) erro
 func (s *guestServer) CopyFromGuest(req *pb.CopyFromGuestRequest, stream pb.GuestService_CopyFromGuestServer) error {
 	log.Printf("[guest-agent] copy-from-guest: path=%s follow_links=%v", req.Path, req.FollowLinks)
 
-	// Stat the source path
-	var info os.FileInfo
-	var err error
 	if req.FollowLinks {
-		info, err = os.Stat(req.Path)
-	} else {
-		info, err = os.Lstat(req.Path)
+		return stream.Send(&pb.CopyFromGuestResponse{Response: &pb.CopyFromGuestResponse_Error{
+			Error: &pb.CopyFromGuestError{Message: "following symlinks is not supported", Path: req.Path},
+		}})
 	}
+	file, err := openGuestPath(req.Path, os.O_RDONLY, 0, false)
 	if err != nil {
 		return stream.Send(&pb.CopyFromGuestResponse{
 			Response: &pb.CopyFromGuestResponse_Error{
@@ -176,13 +165,45 @@ func (s *guestServer) CopyFromGuest(req *pb.CopyFromGuestRequest, stream pb.Gues
 		})
 	}
 
-	if info.IsDir() {
-		// Walk directory and stream all files
-		return s.copyFromGuestDir(req.Path, req.FollowLinks, stream)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		if err == nil {
+			err = fmt.Errorf("path is not a regular file")
+		}
+		return stream.Send(&pb.CopyFromGuestResponse{Response: &pb.CopyFromGuestResponse_Error{
+			Error: &pb.CopyFromGuestError{Message: err.Error(), Path: req.Path},
+		}})
 	}
+	return s.copyFromOpenFile(file, filepath.Base(req.Path), info, stream)
+}
 
-	// Single file
-	return s.copyFromGuestFile(req.Path, "", info, req.FollowLinks, stream, true)
+func (s *guestServer) copyFromOpenFile(file *os.File, relativePath string, info os.FileInfo, stream pb.GuestService_CopyFromGuestServer) error {
+	var uid, gid uint32
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		uid, gid = stat.Uid, stat.Gid
+	}
+	if err := stream.Send(&pb.CopyFromGuestResponse{Response: &pb.CopyFromGuestResponse_Header{
+		Header: &pb.CopyFromGuestHeader{Path: relativePath, Mode: uint32(info.Mode().Perm()), Size: info.Size(), Mtime: info.ModTime().Unix(), Uid: uid, Gid: gid},
+	}}); err != nil {
+		return err
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := file.Read(buf)
+		if n > 0 {
+			if sendErr := stream.Send(&pb.CopyFromGuestResponse{Response: &pb.CopyFromGuestResponse_Data{Data: buf[:n]}}); sendErr != nil {
+				return sendErr
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return stream.Send(&pb.CopyFromGuestResponse{Response: &pb.CopyFromGuestResponse_End{End: &pb.CopyFromGuestEnd{Final: true}}})
 }
 
 // copyFromGuestFile streams a single file

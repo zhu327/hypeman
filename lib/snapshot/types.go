@@ -15,6 +15,9 @@ const (
 	SnapshotKindStandby SnapshotKind = "Standby"
 	// SnapshotKindStopped captures stopped-state disk+metadata only.
 	SnapshotKindStopped SnapshotKind = "Stopped"
+	// SnapshotKindFilesystem captures guest-synchronized disk state without
+	// memory or device state and is always restored by cold boot.
+	SnapshotKindFilesystem SnapshotKind = "Filesystem"
 )
 
 // Snapshot is a centrally stored immutable snapshot resource.
@@ -33,6 +36,11 @@ type Snapshot struct {
 	Compression           *SnapshotCompressionConfig `json:"compression,omitempty"`
 	CompressedSizeBytes   *int64                     `json:"compressed_size_bytes,omitempty"`
 	UncompressedSizeBytes *int64                     `json:"uncompressed_size_bytes,omitempty"`
+	// ArtifactSHA256 is a deterministic digest of all regular payload files,
+	// including relative paths, modes, sizes, and contents.
+	ArtifactSHA256 string `json:"artifact_sha256,omitempty"`
+	// CompatibilityKey identifies every runtime input required for a memory restore.
+	CompatibilityKey string `json:"compatibility_key,omitempty"`
 }
 
 // SnapshotCompressionAlgorithm defines supported compression algorithms.

@@ -115,11 +115,11 @@ type StoredMetadata struct {
 	Volumes []VolumeAttachment // Volumes attached to this instance
 
 	// Timestamps (stored for historical tracking)
-	CreatedAt time.Time
-	ExpiresAt       *time.Time              // Absolute expiration time; nil disables expiration
+	CreatedAt      time.Time
+	ExpiresAt      *time.Time               // Absolute expiration time; nil disables expiration
 	SecretDelivery *vmconfig.SecretDelivery // Delivery-gated startup policy (paths only)
-	StartedAt      *time.Time              // Boot epoch start time (set on create/start; preserved across standby restore)
-	StoppedAt *time.Time // Last time VM was stopped
+	StartedAt      *time.Time               // Boot epoch start time (set on create/start; preserved across standby restore)
+	StoppedAt      *time.Time               // Last time VM was stopped
 
 	// Boot progress markers (derived from guest serial log sentinels and persisted)
 	ProgramStartedAt  *time.Time // Set when guest program handoff/start boundary is reached
@@ -249,6 +249,9 @@ type GPUConfig struct {
 
 // CreateInstanceRequest is the domain request for creating an instance
 type CreateInstanceRequest struct {
+	// ID optionally supplies a stable caller-owned instance identifier. Empty
+	// preserves the historical generated-ID behavior.
+	ID                       string
 	Name                     string                      // Required
 	Image                    string                      // Required: OCI reference
 	Platform                 string                      // Optional: target platform as os/arch[/variant]; drives image resolution and auto-pull. Empty means host platform.
@@ -316,6 +319,8 @@ const (
 	SnapshotKindStandby = snapshot.SnapshotKindStandby
 	// SnapshotKindStopped captures stopped-state disk+metadata only.
 	SnapshotKindStopped = snapshot.SnapshotKindStopped
+	// SnapshotKindFilesystem captures synchronized filesystem state only.
+	SnapshotKindFilesystem = snapshot.SnapshotKindFilesystem
 )
 
 // Snapshot is a centrally stored immutable snapshot resource.
@@ -342,11 +347,17 @@ type StandbyInstanceRequest struct {
 type RestoreSnapshotRequest struct {
 	TargetState      State           // Optional
 	TargetHypervisor hypervisor.Type // Optional, allowed only for Stopped snapshots
+	FilesystemOnly   bool            // Ignore memory/device state and cold-start from disk state
+	CompatibilityKey string          // Required match when restoring memory state; empty preserves compatibility
+	Tags             tags.Tags       // Optional replacement identity tags, persisted atomically with restored metadata
 }
 
 // ForkSnapshotRequest is the domain request for forking from a snapshot.
 type ForkSnapshotRequest struct {
+	ID               string          // Optional stable caller-owned instance ID
 	Name             string          // Required: name for the new instance
+	Tags             tags.Tags       // Optional replacement identity/tags; nil inherits snapshot tags
+	ClearVolumes     bool            // Drop snapshot volume metadata; caller must explicitly reattach authoritative attachments
 	TargetState      State           // Optional
 	TargetHypervisor hypervisor.Type // Optional, allowed only for Stopped snapshots
 }
@@ -366,6 +377,8 @@ type PendingStandbyCompression struct {
 
 // AttachVolumeRequest is the domain request for attaching a volume (used for API compatibility)
 type AttachVolumeRequest struct {
-	MountPath string
-	Readonly  bool
+	MountPath   string
+	Readonly    bool
+	Overlay     bool
+	OverlaySize int64
 }

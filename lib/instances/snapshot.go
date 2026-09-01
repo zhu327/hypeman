@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/kernel/hypeman/lib/forkvm"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/paths"
 	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
 	"github.com/kernel/hypeman/lib/tags"
@@ -153,12 +155,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 			},
 			StoredMetadata: cloneStoredMetadataForSnapshot(meta.StoredMetadata),
 		}
-		sizeBytes, err := snapshotstore.DirectoryFileSize(snapshotGuestDir)
-		if err != nil {
+		if err := m.finalizeSnapshotArtifact(rec, snapshotGuestDir); err != nil {
 			return nil, err
 		}
-		rec.Snapshot.SizeBytes = sizeBytes
-		rec.Snapshot.CompressionState = snapshotstore.SnapshotCompressionStateNone
 		effectiveCompression, err := m.resolveSnapshotCompressionPolicy(stored, req.Compression)
 		if err != nil {
 			return nil, err
@@ -185,6 +184,42 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 		log.InfoContext(ctx, "snapshot created", "instance_id", id, "snapshot_id", snapshotID, "kind", req.Kind)
 		return &rec.Snapshot, nil
 
+	case SnapshotKindFilesystem:
+		if inst.State != StateRunning {
+			return nil, fmt.Errorf("%w: filesystem snapshot requires source in %s, got %s", ErrInvalidState, StateRunning, inst.State)
+		}
+		thaw, err := syncAndFreezeGuest(ctx, stored)
+		if err != nil {
+			return nil, err
+		}
+		thawed := false
+		defer func() {
+			if !thawed {
+				_ = thaw()
+			}
+		}()
+		copyErr := m.copySnapshotPayload(id, snapshotGuestDir)
+		thawErr := thaw()
+		thawed = true
+		if copyErr != nil {
+			if thawErr != nil {
+				return nil, fmt.Errorf("snapshot copy failed: %v; additionally failed to thaw guest: %w", copyErr, thawErr)
+			}
+			return nil, copyErr
+		}
+		if thawErr != nil {
+			return nil, fmt.Errorf("thaw guest filesystem: %w", thawErr)
+		}
+		rec := &snapshotRecord{Snapshot: Snapshot{Id: snapshotID, Name: req.Name, Kind: req.Kind, Tags: tags.Clone(req.Tags), SourceInstanceID: stored.Id, SourceName: stored.Name, SourceHypervisor: stored.HypervisorType, CreatedAt: time.Now()}, StoredMetadata: cloneStoredMetadataForSnapshot(meta.StoredMetadata)}
+		if err := m.finalizeSnapshotArtifact(rec, snapshotGuestDir); err != nil {
+			return nil, err
+		}
+		if err := m.saveSnapshotRecord(rec); err != nil {
+			return nil, err
+		}
+		cu.Release()
+		return &rec.Snapshot, nil
+
 	case SnapshotKindStopped:
 		if inst.State != StateStopped {
 			return nil, fmt.Errorf("%w: stopped snapshot requires source in %s, got %s", ErrInvalidState, StateStopped, inst.State)
@@ -205,12 +240,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 			},
 			StoredMetadata: cloneStoredMetadataForSnapshot(meta.StoredMetadata),
 		}
-		sizeBytes, err := snapshotstore.DirectoryFileSize(snapshotGuestDir)
-		if err != nil {
+		if err := m.finalizeSnapshotArtifact(rec, snapshotGuestDir); err != nil {
 			return nil, err
 		}
-		rec.Snapshot.SizeBytes = sizeBytes
-		rec.Snapshot.CompressionState = snapshotstore.SnapshotCompressionStateNone
 		if err := m.saveSnapshotRecord(rec); err != nil {
 			return nil, err
 		}
@@ -251,6 +283,17 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	if err != nil {
 		return nil, err
 	}
+	// Verify immutable input before compatibility checks, compression
+	// cancellation, target deletion, metadata writes, or any VM transition.
+	if err := m.verifySnapshotArtifact(rec); err != nil {
+		return nil, err
+	}
+	if !req.FilesystemOnly && req.CompatibilityKey != "" && req.CompatibilityKey != rec.Snapshot.CompatibilityKey {
+		return nil, fmt.Errorf("%w: snapshot compatibility key mismatch", ErrNotSupported)
+	}
+	if req.FilesystemOnly {
+		rec.Snapshot.Kind = SnapshotKindFilesystem
+	}
 	if rec.Snapshot.SourceInstanceID != id {
 		return nil, fmt.Errorf("%w: snapshot %s belongs to instance %s", ErrInvalidRequest, snapshotID, rec.Snapshot.SourceInstanceID)
 	}
@@ -272,7 +315,11 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	if err != nil {
 		return nil, err
 	}
-	starter, targetHypervisorVersion, err := m.prepareSnapshotTarget(ctx, rec.Snapshot.Kind, rec.StoredMetadata, targetHypervisor)
+	prepareKind := rec.Snapshot.Kind
+	if prepareKind == SnapshotKindFilesystem {
+		prepareKind = SnapshotKindStopped
+	}
+	starter, targetHypervisorVersion, err := m.prepareSnapshotTarget(ctx, prepareKind, rec.StoredMetadata, targetHypervisor)
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +344,9 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	}
 
 	restored := cloneStoredMetadataWithoutPendingStandbyCompression(rec.StoredMetadata)
+	if req.Tags != nil {
+		restored.Tags = tags.Clone(req.Tags)
+	}
 	restored.Id = sourceMeta.Id
 	restored.Name = sourceMeta.Name
 	restored.ExpiresAt = sourceMeta.ExpiresAt
@@ -314,12 +364,20 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	if targetState == StateStopped {
 		restored.FirecrackerSnapshotCacheKey = ""
 	}
-	if rec.Snapshot.Kind == SnapshotKindStopped {
+	if rec.Snapshot.Kind == SnapshotKindStopped || rec.Snapshot.Kind == SnapshotKindFilesystem {
 		restored.VsockCID = generateVsockCID(id)
 	}
 
 	if err := m.saveMetadata(&metadata{StoredMetadata: restored}); err != nil {
+		// replaceInstanceWithSnapshotPayload keeps the old payload in a sibling
+		// backup until metadata commits. Exchange it back on metadata failure.
+		if rollbackErr := m.rollbackReplacedSnapshotPayload(id); rollbackErr != nil {
+			return nil, errors.Join(fmt.Errorf("save restored metadata: %w", err), rollbackErr)
+		}
 		return nil, fmt.Errorf("save restored metadata: %w", err)
+	}
+	if err := m.commitReplacedSnapshotPayload(id); err != nil {
+		return nil, err
 	}
 
 	switch rec.Snapshot.Kind {
@@ -342,7 +400,8 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 			}
 			return inst, nil
 		}
-	case SnapshotKindStopped:
+	case SnapshotKindStopped, SnapshotKindFilesystem:
+		_ = os.RemoveAll(m.paths.InstanceSnapshotLatest(id))
 		switch targetState {
 		case StateStopped:
 			_ = os.RemoveAll(m.paths.InstanceSnapshotLatest(id))
@@ -372,8 +431,15 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	if err != nil {
 		return nil, err
 	}
-	if err := validateForkVolumeSafety(rec.StoredMetadata.Volumes); err != nil {
-		return nil, fmt.Errorf("%w: snapshot requires readonly volume attachments: %v", ErrNotSupported, err)
+	// Verify before creating a target directory, canceling compression, copying
+	// payload, reserving network identity, or saving target metadata.
+	if err := m.verifySnapshotArtifact(rec); err != nil {
+		return nil, err
+	}
+	if !req.ClearVolumes {
+		if err := validateForkVolumeSafety(rec.StoredMetadata.Volumes); err != nil {
+			return nil, fmt.Errorf("%w: snapshot requires readonly volume attachments: %v", ErrNotSupported, err)
+		}
 	}
 
 	if err := m.ensureInstanceNameAvailableForSnapshotFork(ctx, req.Name, rec.StoredMetadata.NetworkEnabled); err != nil {
@@ -393,7 +459,10 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 		return nil, err
 	}
 
-	forkID := cuid2.Generate()
+	forkID := req.ID
+	if forkID == "" {
+		forkID = cuid2.Generate()
+	}
 	if _, err := m.loadMetadata(forkID); err == nil {
 		return nil, fmt.Errorf("%w: generated fork id already exists", ErrAlreadyExists)
 	} else if !errors.Is(err, ErrNotFound) {
@@ -420,8 +489,14 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 
 	now := time.Now()
 	forkMeta := cloneStoredMetadataWithoutPendingStandbyCompression(rec.StoredMetadata)
+	if req.ClearVolumes {
+		forkMeta.Volumes = nil
+	}
 	forkMeta.Id = forkID
 	forkMeta.Name = req.Name
+	if req.Tags != nil {
+		forkMeta.Tags = tags.Clone(req.Tags)
+	}
 	forkMeta.CreatedAt = now
 	forkMeta.ExpiresAt = nil
 	forkMeta.StartedAt = nil
@@ -509,16 +584,125 @@ func (m *manager) copySnapshotPayload(sourceInstanceID, snapshotGuestDir string)
 
 func (m *manager) replaceInstanceWithSnapshotPayload(snapshotID, instanceID string) error {
 	instanceDir := m.paths.InstanceDir(instanceID)
-	if err := os.RemoveAll(instanceDir); err != nil {
-		return fmt.Errorf("clear instance directory: %w", err)
+	parentDir := filepath.Dir(instanceDir)
+	stageDir, err := os.MkdirTemp(parentDir, ".restore-"+filepath.Base(instanceDir)+"-")
+	if err != nil {
+		return fmt.Errorf("create restore staging directory: %w", err)
 	}
-	if err := forkvm.CopyGuestDirectory(m.paths.SnapshotGuestDir(snapshotID), instanceDir); err != nil {
+	if err := os.Remove(stageDir); err != nil {
+		return fmt.Errorf("prepare restore staging directory: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+
+	snapshotDir := m.paths.SnapshotGuestDir(snapshotID)
+	if err := forkvm.CopyGuestDirectory(snapshotDir, stageDir); err != nil {
 		if errors.Is(err, forkvm.ErrSparseCopyUnsupported) {
 			return fmt.Errorf("restore requires sparse-capable filesystem (SEEK_DATA/SEEK_HOLE unsupported): %w", err)
 		}
-		return fmt.Errorf("restore snapshot payload: %w", err)
+		return fmt.Errorf("stage snapshot payload: %w", err)
+	}
+	sourceSum, err := snapshotArtifactSHA256(snapshotDir)
+	if err != nil {
+		return fmt.Errorf("checksum snapshot payload: %w", err)
+	}
+	stageSum, err := snapshotArtifactSHA256(stageDir)
+	if err != nil {
+		return fmt.Errorf("checksum staged snapshot payload: %w", err)
+	}
+	if stageSum != sourceSum {
+		return fmt.Errorf("staged snapshot payload checksum mismatch: want %s got %s", sourceSum, stageSum)
+	}
+	if err := syncDirectoryTree(stageDir); err != nil {
+		return fmt.Errorf("sync staged snapshot payload: %w", err)
+	}
+
+	// Both directories are siblings, so RENAME_EXCHANGE is a same-filesystem,
+	// indivisible swap: readers see either the complete old payload or the
+	// complete verified staging payload, never an absent/partial instance.
+	if err := renameExchange(stageDir, instanceDir); err != nil {
+		return fmt.Errorf("atomically exchange instance and staged snapshot payload: %w", err)
+	}
+	if err := syncDirectory(parentDir); err != nil {
+		rollbackErr := renameExchange(stageDir, instanceDir)
+		if rollbackErr == nil {
+			_ = syncDirectory(parentDir)
+		}
+		return errors.Join(fmt.Errorf("sync restored instance parent: %w", err), rollbackErr)
+	}
+	// stageDir now names the old payload. Keep it until replacement metadata is
+	// durably committed so restoreSnapshot can exchange it back on failure.
+	backupDir := instanceDir + ".restore-backup"
+	_ = os.RemoveAll(backupDir)
+	if err := os.Rename(stageDir, backupDir); err != nil {
+		rollbackErr := renameExchange(stageDir, instanceDir)
+		return errors.Join(fmt.Errorf("preserve previous instance payload: %w", err), rollbackErr)
+	}
+	return syncDirectory(parentDir)
+}
+
+func (m *manager) rollbackReplacedSnapshotPayload(instanceID string) error {
+	instanceDir := m.paths.InstanceDir(instanceID)
+	backupDir := instanceDir + ".restore-backup"
+	if _, err := os.Stat(backupDir); err != nil {
+		return err
+	}
+	if err := renameExchange(backupDir, instanceDir); err != nil {
+		return fmt.Errorf("rollback restored payload: %w", err)
+	}
+	return syncDirectory(filepath.Dir(instanceDir))
+}
+
+func (m *manager) commitReplacedSnapshotPayload(instanceID string) error {
+	instanceDir := m.paths.InstanceDir(instanceID)
+	backupDir := instanceDir + ".restore-backup"
+	if err := os.RemoveAll(backupDir); err != nil {
+		return fmt.Errorf("remove previous instance payload after metadata commit: %w", err)
+	}
+	return syncDirectory(filepath.Dir(instanceDir))
+}
+
+func syncDirectoryTree(root string) error {
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		file, err := os.OpenFile(path, os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		syncErr := file.Sync()
+		closeErr := file.Close()
+		return errors.Join(syncErr, closeErr)
+	}); err != nil {
+		return err
+	}
+	var dirs []string
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := syncDirectory(dirs[i]); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := dir.Sync()
+	return errors.Join(syncErr, dir.Close())
 }
 
 func (m *manager) prepareSnapshotTarget(ctx context.Context, snapshotKind SnapshotKind, source StoredMetadata, target hypervisor.Type) (hypervisor.VMStarter, string, error) {
@@ -545,7 +729,7 @@ func (m *manager) resolveSnapshotTargetHypervisor(rec *snapshotRecord, requested
 		return rec.StoredMetadata.HypervisorType, nil
 	}
 	if rec.Snapshot.Kind == SnapshotKindStandby {
-		return "", fmt.Errorf("%w: target_hypervisor is only allowed for stopped snapshots", ErrInvalidRequest)
+		return "", fmt.Errorf("%w: target_hypervisor is only allowed for stopped/filesystem snapshots", ErrInvalidRequest)
 	}
 	if _, err := m.getVMStarter(requested); err != nil {
 		return "", fmt.Errorf("%w: unsupported target hypervisor %q", ErrInvalidRequest, requested)
@@ -562,8 +746,8 @@ func resolveSnapshotTargetState(kind SnapshotKind, requested State) (State, erro
 }
 
 func validateCreateSnapshotRequest(req CreateSnapshotRequest) error {
-	if req.Kind != SnapshotKindStandby && req.Kind != SnapshotKindStopped {
-		return fmt.Errorf("%w: kind must be one of %s, %s", ErrInvalidRequest, SnapshotKindStandby, SnapshotKindStopped)
+	if req.Kind != SnapshotKindStandby && req.Kind != SnapshotKindStopped && req.Kind != SnapshotKindFilesystem {
+		return fmt.Errorf("%w: kind must be one of %s, %s, %s", ErrInvalidRequest, SnapshotKindStandby, SnapshotKindStopped, SnapshotKindFilesystem)
 	}
 	if req.Kind == SnapshotKindStopped && req.Compression != nil && req.Compression.Enabled {
 		return fmt.Errorf("%w: compression is only supported for standby snapshots", ErrInvalidRequest)
@@ -574,6 +758,9 @@ func validateCreateSnapshotRequest(req CreateSnapshotRequest) error {
 	if err := tags.Validate(req.Tags); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
+	if req.Kind == SnapshotKindFilesystem && req.Compression != nil && req.Compression.Enabled {
+		return fmt.Errorf("%w: compression is not supported for filesystem snapshots", ErrInvalidRequest)
+	}
 	if req.Name != "" {
 		if err := validateInstanceName(req.Name); err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
@@ -583,6 +770,14 @@ func validateCreateSnapshotRequest(req CreateSnapshotRequest) error {
 }
 
 func validateForkSnapshotRequest(req ForkSnapshotRequest) error {
+	if req.ID != "" {
+		if err := paths.ValidatePathComponent(req.ID); err != nil {
+			return fmt.Errorf("%w: invalid instance id: %v", ErrInvalidRequest, err)
+		}
+	}
+	if err := tags.Validate(req.Tags); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
 	if err := validateInstanceName(req.Name); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -623,6 +818,38 @@ func (m *manager) ensureInstanceNameAvailableForSnapshotFork(ctx context.Context
 			return fmt.Errorf("%w: instance name '%s' already exists in network", ErrAlreadyExists, name)
 		}
 	}
+	return nil
+}
+
+func (m *manager) verifySnapshotArtifact(rec *snapshotRecord) error {
+	// Records created by releases before checksums remain readable for API
+	// compatibility. New records always carry and verify a digest.
+	if rec.Snapshot.ArtifactSHA256 == "" {
+		return nil
+	}
+	got, err := snapshotArtifactSHA256(m.paths.SnapshotGuestDir(rec.Snapshot.Id))
+	if err != nil {
+		return fmt.Errorf("checksum snapshot artifact: %w", err)
+	}
+	if got != rec.Snapshot.ArtifactSHA256 {
+		return fmt.Errorf("%w: snapshot checksum mismatch", ErrInvalidRequest)
+	}
+	return nil
+}
+
+func (m *manager) finalizeSnapshotArtifact(rec *snapshotRecord, guestDir string) error {
+	size, err := snapshotstore.DirectoryFileSize(guestDir)
+	if err != nil {
+		return err
+	}
+	digest, err := snapshotArtifactSHA256(guestDir)
+	if err != nil {
+		return fmt.Errorf("checksum snapshot artifact: %w", err)
+	}
+	rec.Snapshot.SizeBytes = size
+	rec.Snapshot.ArtifactSHA256 = digest
+	rec.Snapshot.CompatibilityKey = SnapshotCompatibilityKey(rec.StoredMetadata)
+	rec.Snapshot.CompressionState = snapshotstore.SnapshotCompressionStateNone
 	return nil
 }
 

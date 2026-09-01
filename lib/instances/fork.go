@@ -140,7 +140,7 @@ func ensureGuestAgentReadyForForkPhase(ctx context.Context, inst *StoredMetadata
 
 	var stdout, stderr bytes.Buffer
 	exit, err := guest.ExecIntoInstance(ctx, dialer, guest.ExecOptions{
-		Command:      []string{"true"},
+		Command:      []string{"/bin/busybox", "true"},
 		Stdout:       &stdout,
 		Stderr:       &stderr,
 		WaitForAgent: 120 * time.Second,
