@@ -36,6 +36,13 @@ func ExtractCaddyBinary(p *paths.Paths) (string, error) {
 		return "", fmt.Errorf("read embedded caddy binary: %w", err)
 	}
 
+	// A placeholder payload means the release artifact was never downloaded
+	// into this checkout/module. Fail with the operator fix instead of
+	// extracting a broken binary.
+	if len(data) > 0 && data[0] != 0x7f {
+		return "", fmt.Errorf("caddy binary for %s is a placeholder; run `make ensure-caddy-binaries` in a hypeman checkout before using ingress", caddyArch)
+	}
+
 	// Compute hash of embedded binary
 	hash := sha256.Sum256(data)
 	embeddedHash := hex.EncodeToString(hash[:])

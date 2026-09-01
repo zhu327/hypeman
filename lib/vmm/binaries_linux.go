@@ -13,10 +13,14 @@ import (
 	"github.com/kernel/hypeman/lib/paths"
 )
 
-//go:embed binaries/cloud-hypervisor/v49.0/x86_64/cloud-hypervisor
-//go:embed binaries/cloud-hypervisor/v49.0/aarch64/cloud-hypervisor
-//go:embed binaries/cloud-hypervisor/v51.1/x86_64/cloud-hypervisor
-//go:embed binaries/cloud-hypervisor/v51.1/aarch64/cloud-hypervisor
+// The Cloud Hypervisor binaries are large release artifacts and are not
+// committed to the repository. The embed pattern matches the placeholder
+// file shipped in the repo; consumers that actually start Cloud Hypervisor
+// must first populate the binaries via `make download-ch-binaries`.
+// Library consumers that never start Cloud Hypervisor (e.g. firepaas, which
+// only uses Firecracker) can build without downloading them.
+//
+//go:embed binaries/cloud-hypervisor
 var binaryFS embed.FS
 
 type CHVersion string
@@ -71,6 +75,13 @@ func ExtractBinary(p *paths.Paths, version CHVersion) (string, error) {
 	data, err := binaryFS.ReadFile(embeddedPath)
 	if err != nil {
 		return "", fmt.Errorf("read embedded binary: %w", err)
+	}
+
+	// A placeholder payload means the release artifact was never downloaded
+	// into this checkout/module. Point the operator at the fix instead of
+	// failing deep inside the extract path.
+	if len(data) > 0 && data[0] != 0x7f {
+		return "", fmt.Errorf("cloud-hypervisor binary for %s/%s is a placeholder; run `make download-ch-binaries` in a hypeman checkout or set a custom binary path before using Cloud Hypervisor", version, arch)
 	}
 
 	tmpFile, err := os.CreateTemp(extractDir, "cloud-hypervisor-*")
