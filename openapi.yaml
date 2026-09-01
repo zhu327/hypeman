@@ -2844,6 +2844,13 @@ paths:
           schema:
             type: string
           description: Instance ID or name
+        - name: graceful_shutdown
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: true
+          description: Whether to attempt graceful guest shutdown before deleting the instance
       responses:
         204:
           description: Instance deleted
@@ -2991,6 +2998,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         409:
           description: Conflict - instance not in standby or no snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "499":
+          description: Client closed request
           content:
             application/json:
               schema:

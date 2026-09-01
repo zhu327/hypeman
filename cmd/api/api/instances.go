@@ -570,7 +570,12 @@ func (s *ApiService) DeleteInstance(ctx context.Context, request oapi.DeleteInst
 	}
 	log := logger.FromContext(ctx)
 
-	err := s.InstanceManager.DeleteInstance(ctx, inst.Id)
+	options := instances.DeleteInstanceOptions{}
+	if request.Params.GracefulShutdown != nil {
+		options.SkipGracefulShutdown = !*request.Params.GracefulShutdown
+	}
+
+	err := s.InstanceManager.DeleteInstanceWithOptions(ctx, inst.Id, options)
 	if err != nil {
 		log.ErrorContext(ctx, "failed to delete instance", "error", err)
 		return oapi.DeleteInstance500JSONResponse{
@@ -656,6 +661,12 @@ func (s *ApiService) RestoreInstance(ctx context.Context, request oapi.RestoreIn
 	result, err := s.InstanceManager.RestoreInstance(ctx, inst.Id)
 	if err != nil {
 		switch {
+		case errors.Is(err, context.Canceled):
+			log.DebugContext(ctx, "restore request canceled")
+			return oapi.RestoreInstance499JSONResponse{
+				Code:    "client_closed_request",
+				Message: "request canceled",
+			}, nil
 		case errors.Is(err, instances.ErrNotFound):
 			return oapi.RestoreInstance404JSONResponse{
 				Code:    "not_found",

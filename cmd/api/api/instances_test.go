@@ -242,8 +242,18 @@ type captureCreateManager struct {
 	captureManager[instances.CreateInstanceRequest]
 }
 
+type captureDeleteManager struct {
+	instances.Manager
+	options instances.DeleteInstanceOptions
+}
+
 func newCaptureCreateManager(manager instances.Manager) *captureCreateManager {
 	return &captureCreateManager{captureManager: newCaptureManager[instances.CreateInstanceRequest](manager)}
+}
+
+func (m *captureDeleteManager) DeleteInstanceWithOptions(_ context.Context, _ string, options instances.DeleteInstanceOptions) error {
+	m.options = options
+	return nil
 }
 
 type captureForkManager struct {
@@ -337,6 +347,44 @@ func (m *captureCreateManager) CreateInstance(ctx context.Context, req instances
 		},
 		State: instances.StateRunning,
 	}, nil
+}
+
+func TestDeleteInstance_GracefulShutdown(t *testing.T) {
+	t.Parallel()
+
+	falseValue := false
+	trueValue := true
+	tests := []struct {
+		name                 string
+		gracefulShutdown     *bool
+		skipGracefulShutdown bool
+	}{
+		{name: "default"},
+		{name: "enabled", gracefulShutdown: &trueValue},
+		{name: "disabled", gracefulShutdown: &falseValue, skipGracefulShutdown: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := newTestService(t)
+			manager := &captureDeleteManager{Manager: svc.InstanceManager}
+			svc.InstanceManager = manager
+			inst := &instances.Instance{StoredMetadata: instances.StoredMetadata{Id: "inst-delete"}}
+			requestCtx := mw.WithResolvedInstance(ctx(), inst.Id, inst)
+
+			resp, err := svc.DeleteInstance(requestCtx, oapi.DeleteInstanceRequestObject{
+				Id: inst.Id,
+				Params: oapi.DeleteInstanceParams{
+					GracefulShutdown: tt.gracefulShutdown,
+				},
+			})
+
+			require.NoError(t, err)
+			_, ok := resp.(oapi.DeleteInstance204Response)
+			require.True(t, ok)
+			assert.Equal(t, tt.skipGracefulShutdown, manager.options.SkipGracefulShutdown)
+		})
+	}
 }
 
 func TestCreateInstance_TTL(t *testing.T) {
@@ -899,9 +947,7 @@ func TestCreateInstance_ErrorStatusMapping(t *testing.T) {
 }
 
 // errActionInstanceManager is a fake whose lifecycle actions always fail with a
-// preset error, used to assert action handlers map a deleted-image
-// images.ErrNotFound (resolved at action time, e.g. start/restore/fork of a
-// stopped instance whose image was removed) to a 404 instead of a blanket 500.
+// preset error.
 type errActionInstanceManager struct {
 	instances.Manager
 	err error
@@ -921,6 +967,51 @@ func (m *errActionInstanceManager) ForkInstance(context.Context, string, instanc
 
 func (m *errActionInstanceManager) RestoreSnapshot(context.Context, string, string, instances.RestoreSnapshotRequest) (*instances.Instance, error) {
 	return nil, m.err
+}
+
+func TestRestoreInstance_ErrorMapping(t *testing.T) {
+	t.Parallel()
+
+	resolved := &instances.Instance{
+		StoredMetadata: instances.StoredMetadata{Id: "inst-restore-error"},
+	}
+	tests := []struct {
+		name         string
+		err          error
+		wantResponse oapi.RestoreInstanceResponseObject
+	}{
+		{
+			name: "client cancellation -> 499",
+			err:  fmt.Errorf("restore from snapshot: %w", context.Canceled),
+			wantResponse: oapi.RestoreInstance499JSONResponse{
+				Code:    "client_closed_request",
+				Message: "request canceled",
+			},
+		},
+		{
+			name: "internal failure -> 500",
+			err:  fmt.Errorf("restore from snapshot: hypervisor failed"),
+			wantResponse: oapi.RestoreInstance500JSONResponse{
+				Code:    "internal_error",
+				Message: "failed to restore instance",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			svc := newTestService(t)
+			svc.InstanceManager = &errActionInstanceManager{Manager: svc.InstanceManager, err: tt.err}
+
+			resp, err := svc.RestoreInstance(
+				mw.WithResolvedInstance(ctx(), resolved.Id, resolved),
+				oapi.RestoreInstanceRequestObject{Id: resolved.Id},
+			)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantResponse, resp)
+		})
+	}
 }
 
 func TestInstanceActions_ImageNotFoundMapsTo404(t *testing.T) {
