@@ -83,6 +83,14 @@ func (m *manager) buildGuestConfig(ctx context.Context, inst *Instance, imageInf
 		cfg.GuestGW = netConfig.Gateway
 		cfg.GuestDNS = netConfig.DNS
 	}
+	// IPv6 workload override（调用方注入，firepaas ULA）：StoredMetadata 持久化，
+	// 与 hypeman 自有 v4 IPAM 正交。空 = IPv4-only（零回归）。
+	if inst.IPv6Address != "" {
+		cfg.GuestIP6 = inst.IPv6Address
+		cfg.GuestCIDR6 = inst.IPv6Prefix
+		cfg.GuestGW6 = inst.IPv6Gateway
+		cfg.GuestDNS6 = inst.IPv6DNS
+	}
 
 	if proxyCfg != nil && proxyCfg.Enabled {
 		cfg.EgressProxy = &vmconfig.EgressProxyConfig{

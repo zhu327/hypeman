@@ -111,6 +111,13 @@ type StoredMetadata struct {
 	Credentials    map[string]CredentialPolicy
 	IP             string // Assigned IP address (empty if NetworkEnabled=false)
 	MAC            string // Assigned MAC address (empty if NetworkEnabled=false)
+	// IPv6 workload override（调用方注入，如 firepaas ADR-0040 ULA；空 = 无 v6）。
+	// 与 hypeman 自有 IPAM 正交：分配器不管 v6，guest config 原样透传。
+	// 跨重启持久化（metadata.json），start/restore 重建 guest config 时复用。
+	IPv6Address string // ULA 地址，可带 "/prefix"（优先级高于 IPv6Prefix）
+	IPv6Prefix  int    // 前缀长（0 = 未指定，init 默认 /128 主机地址）
+	IPv6Gateway string // v6 网关（link-local 或 ULA；空 = 不设默认路由）
+	IPv6DNS     string // v6 nameserver（追加为 resolv.conf 第二条）
 
 	// Attached volumes
 	Volumes []VolumeAttachment // Volumes attached to this instance
@@ -256,39 +263,45 @@ type CreateInstanceRequest struct {
 	// ID optionally supplies a stable caller-owned instance identifier. Empty
 	// preserves the historical generated-ID behavior.
 	ID                       string
-	Name                     string                      // Required
-	Image                    string                      // Required: OCI reference
-	Platform                 string                      // Optional: target platform as os/arch[/variant]; drives image resolution and auto-pull. Empty means host platform.
-	Size                     int64                       // Base memory in bytes (default: 1GB)
-	HotplugSize              int64                       // Hotplug memory in bytes (default: 0, set explicitly to enable)
-	OverlaySize              int64                       // Overlay disk size in bytes (default: 10GB)
-	Vcpus                    int                         // Default 2
-	NetworkBandwidthDownload int64                       // Download rate limit bytes/sec (0 = auto, proportional to CPU)
-	NetworkBandwidthUpload   int64                       // Upload rate limit bytes/sec (0 = auto, proportional to CPU)
-	DiskIOBps                int64                       // Disk I/O rate limit bytes/sec (0 = auto, proportional to CPU)
-	Env                      map[string]string           // Optional environment variables
-	Tags                     tags.Tags                   // Optional user-defined key-value tags
-	NetworkEnabled           bool                        // Whether to enable networking (uses default network)
-	NetworkEgress            *NetworkEgressPolicy        // Optional host-mediated egress policy
-	Credentials              map[string]CredentialPolicy // Optional host-managed credential brokering policies
-	Devices                  []string                    // Device IDs or names to attach (GPU passthrough)
-	Volumes                  []VolumeAttachment          // Volumes to attach at creation time
-	Hypervisor               hypervisor.Type             // Optional: hypervisor type (defaults to config)
-	HypervisorVersion        string                      // Optional: hypervisor version (defaults to configured default)
-	GPU                      *GPUConfig                  // Optional: vGPU configuration
-	Entrypoint               []string                    // Override image entrypoint (nil = use image default)
-	Cmd                      []string                    // Override image cmd (nil = use image default)
-	SkipKernelHeaders        bool                        // Skip kernel headers installation (disables DKMS)
-	SkipGuestAgent           bool                        // Skip guest-agent installation (disables exec/stat API)
-	SnapshotPolicy           *SnapshotPolicy             // Optional snapshot policy defaults for this instance
-	AutoStandby              *autostandby.Policy         // Optional automatic standby policy
-	HealthCheck              *healthcheck.Policy         // Optional workload health check policy
-	RestartPolicy            *restartpolicy.Policy       // Optional whole-instance restart policy
-	TTL                      *time.Duration              // Optional lifetime from creation; zero disables expiration
-	ExpiresAt                *time.Time                  // Optional absolute expiration time; mutually exclusive with TTL
-	SecretDelivery           *vmconfig.SecretDelivery    // Optional delivery-gated startup policy (paths only; values travel over the guest channel)
-	AllowSystemVolumeMounts  bool                        // Internal only: permits attaching reserved system volumes. Never populated from API requests.
-	SystemVolumeMountPaths   []string                    // Internal only: exact system paths reserved volumes may mount at.
+	Name                     string            // Required
+	Image                    string            // Required: OCI reference
+	Platform                 string            // Optional: target platform as os/arch[/variant]; drives image resolution and auto-pull. Empty means host platform.
+	Size                     int64             // Base memory in bytes (default: 1GB)
+	HotplugSize              int64             // Hotplug memory in bytes (default: 0, set explicitly to enable)
+	OverlaySize              int64             // Overlay disk size in bytes (default: 10GB)
+	Vcpus                    int               // Default 2
+	NetworkBandwidthDownload int64             // Download rate limit bytes/sec (0 = auto, proportional to CPU)
+	NetworkBandwidthUpload   int64             // Upload rate limit bytes/sec (0 = auto, proportional to CPU)
+	DiskIOBps                int64             // Disk I/O rate limit bytes/sec (0 = auto, proportional to CPU)
+	Env                      map[string]string // Optional environment variables
+	Tags                     tags.Tags         // Optional user-defined key-value tags
+	NetworkEnabled           bool              // Whether to enable networking (uses default network)
+	// IPv6 workload override（透传进 StoredMetadata，见上）。firepaas 用它
+	// 下发 PG 分配的 ULA；CLI/其他调用方留空即 IPv4-only（零回归）。
+	IPv6Address             string
+	IPv6Prefix              int
+	IPv6Gateway             string
+	IPv6DNS                 string
+	NetworkEgress           *NetworkEgressPolicy        // Optional host-mediated egress policy
+	Credentials             map[string]CredentialPolicy // Optional host-managed credential brokering policies
+	Devices                 []string                    // Device IDs or names to attach (GPU passthrough)
+	Volumes                 []VolumeAttachment          // Volumes to attach at creation time
+	Hypervisor              hypervisor.Type             // Optional: hypervisor type (defaults to config)
+	HypervisorVersion       string                      // Optional: hypervisor version (defaults to configured default)
+	GPU                     *GPUConfig                  // Optional: vGPU configuration
+	Entrypoint              []string                    // Override image entrypoint (nil = use image default)
+	Cmd                     []string                    // Override image cmd (nil = use image default)
+	SkipKernelHeaders       bool                        // Skip kernel headers installation (disables DKMS)
+	SkipGuestAgent          bool                        // Skip guest-agent installation (disables exec/stat API)
+	SnapshotPolicy          *SnapshotPolicy             // Optional snapshot policy defaults for this instance
+	AutoStandby             *autostandby.Policy         // Optional automatic standby policy
+	HealthCheck             *healthcheck.Policy         // Optional workload health check policy
+	RestartPolicy           *restartpolicy.Policy       // Optional whole-instance restart policy
+	TTL                     *time.Duration              // Optional lifetime from creation; zero disables expiration
+	ExpiresAt               *time.Time                  // Optional absolute expiration time; mutually exclusive with TTL
+	SecretDelivery          *vmconfig.SecretDelivery    // Optional delivery-gated startup policy (paths only; values travel over the guest channel)
+	AllowSystemVolumeMounts bool                        // Internal only: permits attaching reserved system volumes. Never populated from API requests.
+	SystemVolumeMountPaths  []string                    // Internal only: exact system paths reserved volumes may mount at.
 }
 
 // StartInstanceRequest is the domain request for starting a stopped instance

@@ -19,6 +19,14 @@ type Config struct {
 	GuestCIDR      int    `json:"guest_cidr,omitempty"`
 	GuestGW        string `json:"guest_gw,omitempty"`
 	GuestDNS       string `json:"guest_dns,omitempty"`
+	// IPv6 workload 地址（firepaas ADR-0040 §25 guest 契约面扩展）。
+	// GuestIP6/GuestGW6/GuestDNS6 为空时 guest init 完全保持 legacy IPv4-only
+	// 行为；GuestIP6 可携带 "addr/prefix" 形态（优先级高于 GuestCIDR6）。
+	// 由调用方（hypeman CLI 或 firepaas agentd）注入；未注入即无 v6。
+	GuestIP6   string `json:"guest_ip6,omitempty"`
+	GuestCIDR6 int    `json:"guest_cidr6,omitempty"`
+	GuestGW6   string `json:"guest_gw6,omitempty"`
+	GuestDNS6  string `json:"guest_dns6,omitempty"`
 
 	// Volume mounts
 	VolumeMounts []VolumeMount `json:"volume_mounts,omitempty"`

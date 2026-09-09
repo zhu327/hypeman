@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -387,6 +389,10 @@ func (m *manager) createInstance(
 		Env:                      req.Env,
 		Tags:                     tags.Clone(req.Tags),
 		NetworkEnabled:           req.NetworkEnabled,
+		IPv6Address:              req.IPv6Address,
+		IPv6Prefix:               req.IPv6Prefix,
+		IPv6Gateway:              req.IPv6Gateway,
+		IPv6DNS:                  req.IPv6DNS,
 		NetworkEgress:            cloneNetworkEgressPolicy(req.NetworkEgress),
 		Credentials:              cloneCredentialPolicies(req.Credentials),
 		CreatedAt:                createdAt,
@@ -622,6 +628,43 @@ func resolveCreateExpiration(req CreateInstanceRequest, now time.Time) (*time.Ti
 	return &expiresAt, nil
 }
 
+// validateIPv6Override 校验调用方注入的 v6 地址族（空 = 未注入，直接过）。
+// GuestIP6 可带 "/prefix"（与 vmconfig/init 约定一致，优先级高于 prefix
+// 参数）；网关与 DNS 必须是合法 IP（网关可为 link-local）。
+func validateIPv6Override(addr string, prefix int, gateway, dns string) error {
+	if addr == "" {
+		if gateway != "" || dns != "" {
+			return fmt.Errorf("%w: ipv6 gateway/dns require ipv6 address", ErrInvalidRequest)
+		}
+		return nil
+	}
+	a := addr
+	if i := strings.LastIndex(addr, "/"); i >= 0 {
+		a = addr[:i]
+		bits, err := strconv.Atoi(addr[i+1:])
+		if err != nil || bits < 0 || bits > 128 {
+			return fmt.Errorf("%w: invalid ipv6 prefix in %q", ErrInvalidRequest, addr)
+		}
+	}
+	parsed, err := netip.ParseAddr(a)
+	if err != nil || !parsed.Is6() || parsed.Is4In6() {
+		return fmt.Errorf("%w: invalid ipv6 address %q", ErrInvalidRequest, addr)
+	}
+	if prefix < 0 || prefix > 128 {
+		return fmt.Errorf("%w: invalid ipv6 prefix length %d", ErrInvalidRequest, prefix)
+	}
+	for name, v := range map[string]string{"gateway": gateway, "dns": dns} {
+		if v == "" {
+			continue
+		}
+		g, err := netip.ParseAddr(v)
+		if err != nil || !g.Is6() || g.Is4In6() {
+			return fmt.Errorf("%w: invalid ipv6 %s %q", ErrInvalidRequest, name, v)
+		}
+	}
+	return nil
+}
+
 // validateCreateRequest validates the create instance request.
 // The request is mutated in-place to persist normalized egress/credential policy fields.
 func validateCreateRequest(req *CreateInstanceRequest) error {
@@ -674,6 +717,12 @@ func validateCreateRequest(req *CreateInstanceRequest) error {
 		if err := validateCredentialEnvBindings(normalizedCredentials, req.Env); err != nil {
 			return err
 		}
+	}
+	if req.IPv6Address != "" && !req.NetworkEnabled {
+		return fmt.Errorf("%w: ipv6 override requires network.enabled=true", ErrInvalidRequest)
+	}
+	if err := validateIPv6Override(req.IPv6Address, req.IPv6Prefix, req.IPv6Gateway, req.IPv6DNS); err != nil {
+		return err
 	}
 	if err := tags.Validate(req.Tags); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
