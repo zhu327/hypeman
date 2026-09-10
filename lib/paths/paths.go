@@ -161,6 +161,12 @@ func (p *Paths) ImageContentMetadata(digestHex string) string {
 	return filepath.Join(p.ImageContentDir(digestHex), "metadata.json")
 }
 
+// ImageContentManifestModel returns the path to the persisted OCI manifest
+// model (layer descriptors, config, platform) for content-addressed image data.
+func (p *Paths) ImageContentManifestModel(digestHex string) string {
+	return filepath.Join(p.ImageContentDir(digestHex), "manifest.json")
+}
+
 // ImageRepositoriesDir returns the root directory for repository tag references.
 func (p *Paths) ImageRepositoriesDir() string {
 	return filepath.Join(p.dataDir, "images", "repositories")
@@ -270,6 +276,11 @@ func (p *Paths) InstanceHypemanLog(id string) string {
 	return filepath.Join(p.InstanceLogs(id), "hypeman.log")
 }
 
+// InstanceSWTPMLog returns the path to the instance software TPM log.
+func (p *Paths) InstanceSWTPMLog(id string) string {
+	return filepath.Join(p.InstanceLogs(id), "swtpm.log")
+}
+
 // InstanceSnapshots returns the path to instance snapshots directory.
 func (p *Paths) InstanceSnapshots(id string) string {
 	return filepath.Join(p.InstanceDir(id), "snapshots")
@@ -341,6 +352,11 @@ func (p *Paths) DeviceDir(id string) string {
 // DeviceMetadata returns the path to device metadata.json.
 func (p *Paths) DeviceMetadata(id string) string {
 	return filepath.Join(p.DeviceDir(id), "metadata.json")
+}
+
+// VFHealthState returns the path to the persisted vGPU VF health file.
+func (p *Paths) VFHealthState() string {
+	return filepath.Join(p.dataDir, "gpu", "vf-health.json")
 }
 
 // Volume path methods
