@@ -96,3 +96,28 @@ func TestSnapshotCompatibilityKeyIncludesRuntimeInputs(t *testing.T) {
 		require.NotEqual(t, key, SnapshotCompatibilityKey(other))
 	}
 }
+
+func TestRefreshSnapshotArtifactDigestAfterInPlaceRewrite(t *testing.T) {
+	mgr, _ := setupTestManager(t)
+	snapshotID := "digest-refresh"
+	guestDir := mgr.paths.SnapshotGuestDir(snapshotID)
+	require.NoError(t, os.MkdirAll(guestDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(guestDir, "mem.zst"), []byte("compressed"), 0o600))
+
+	rec := &snapshotRecord{Snapshot: Snapshot{Id: snapshotID, Name: snapshotID, Kind: SnapshotKindStandby, CreatedAt: time.Now()}}
+	require.NoError(t, mgr.finalizeSnapshotArtifact(rec, guestDir))
+	require.NoError(t, mgr.saveSnapshotRecord(rec))
+
+	// Simulate ensureSnapshotMemoryReady replacing the compressed file in place.
+	require.NoError(t, os.Remove(filepath.Join(guestDir, "mem.zst")))
+	require.NoError(t, os.WriteFile(filepath.Join(guestDir, "mem"), []byte("raw-data"), 0o600))
+	require.NoError(t, mgr.refreshSnapshotArtifactDigest(snapshotID))
+
+	updated, err := mgr.loadSnapshotRecord(snapshotID)
+	require.NoError(t, err)
+	want, err := snapshotArtifactSHA256(guestDir)
+	require.NoError(t, err)
+	require.Equal(t, want, updated.Snapshot.ArtifactSHA256)
+	require.NotEqual(t, rec.Snapshot.ArtifactSHA256, updated.Snapshot.ArtifactSHA256)
+	require.NoError(t, mgr.verifySnapshotArtifact(updated))
+}

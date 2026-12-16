@@ -14,7 +14,7 @@ import (
 func newQuarantineTestManager(t *testing.T) (*manager, *paths.Paths, string) {
 	t.Helper()
 	p := paths.New(t.TempDir())
-	m := &manager{paths: p}
+	m := &manager{paths: p, layers: newLayerStore(p, 1)}
 	repo, digest := "docker.io/library/test", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	require.NoError(t, writeMetadata(p, repo, digest, &imageMetadata{Name: repo + "@sha256:" + digest, Digest: "sha256:" + digest, Status: StatusReady, CreatedAt: time.Now()}))
 	require.NoError(t, os.WriteFile(digestPath(p, repo, digest), []byte("disk"), 0600))
@@ -82,4 +82,45 @@ func TestImageQuarantineRejectsActiveReferenceBeforeRename(t *testing.T) {
 	require.ErrorIs(t, err, ErrInUse)
 	_, err = m.GetImage(context.Background(), name)
 	require.NoError(t, err)
+}
+
+func TestImageQuarantineSharedContentAndLegacyBackup(t *testing.T) {
+	ctx := context.Background()
+	m, p, name := newQuarantineTestManager(t)
+	ref, err := ParseNormalizedRef(name)
+	require.NoError(t, err)
+	digestHex := ref.DigestHex()
+
+	// A tag in another repository shares the content-addressed digest; the
+	// quarantine must refuse to move it out from under that tag.
+	require.NoError(t, createTagSymlink(p, "docker.io/library/other", "latest", digestHex))
+	_, err = m.QuarantineImage(ctx, name, "shared", func(context.Context, ImageIdentity) error { return nil })
+	require.ErrorIs(t, err, ErrInUse)
+	require.NoError(t, deleteTag(p, "docker.io/library/other", "latest"))
+
+	// A stale legacy digest directory alongside canonical content must be
+	// hidden too, otherwise it becomes visible while content is quarantined.
+	require.NoError(t, os.MkdirAll(p.ImageDigestDir(ref.Repository(), digestHex), 0755))
+	require.NoError(t, writeMetadataFile(p.ImageMetadata(ref.Repository(), digestHex), &imageMetadata{
+		Name: ref.String(), Digest: "sha256:" + digestHex, Status: StatusReady, CreatedAt: time.Now(),
+	}))
+	require.NoError(t, os.WriteFile(p.ImageDigestPath(ref.Repository(), digestHex), []byte("legacy"), 0600))
+
+	claim, err := m.QuarantineImage(ctx, name, "legacy-backup", func(context.Context, ImageIdentity) error { return nil })
+	require.NoError(t, err)
+	_, err = m.GetImage(ctx, name)
+	require.Error(t, err)
+	require.NoError(t, m.RollbackImageQuarantine(ctx, claim.ClaimID, claim.Token))
+	_, err = m.GetImage(ctx, name)
+	require.NoError(t, err)
+	require.FileExists(t, p.ImageDigestPath(ref.Repository(), digestHex))
+	require.FileExists(t, p.ImageContentPath(digestHex))
+
+	claim, err = m.QuarantineImage(ctx, name, "legacy-finalize", func(context.Context, ImageIdentity) error { return nil })
+	require.NoError(t, err)
+	require.NoError(t, m.FinalizeImageQuarantine(ctx, claim.ClaimID, claim.Token, func(context.Context, ImageIdentity) error { return nil }))
+	_, err = os.Stat(p.ImageDigestDir(ref.Repository(), digestHex))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(p.ImageContentDir(digestHex))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

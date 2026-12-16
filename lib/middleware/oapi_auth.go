@@ -3,17 +3,23 @@ package middleware
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
 	v2 "github.com/docker/distribution/registry/api/v2"
 	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
+	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/scopes"
+	"github.com/kernel/hypeman/lib/tokenrevocation"
+	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 )
 
 // errRepoNotAllowed is returned when a valid token doesn't have access to the requested repository.
@@ -22,6 +28,9 @@ var errRepoNotAllowed = errors.New("repository not allowed by token")
 // errInvalidTokenType is returned when a token is valid JWT but carries claims
 // reserved for registry-scoped builder tokens.
 var errInvalidTokenType = errors.New("invalid token type")
+
+// errTokenRevoked is returned when a correctly signed token is on the revocation list.
+var errTokenRevoked = errors.New("token revoked")
 
 type contextKey string
 
@@ -49,14 +58,16 @@ type RegistryTokenClaims struct {
 	// Legacy format fields (kept for backward compat)
 	Repositories []string `json:"repos,omitempty"`
 	Scope        string   `json:"scope,omitempty"`
+
+	// Permissions is only read to report whether the claim is present;
+	// repository access decides what a registry token may do.
+	Permissions json.RawMessage `json:"permissions,omitempty"`
 }
 
 // OapiAuthenticationFunc creates an AuthenticationFunc compatible with nethttp-middleware
 // that validates JWT bearer tokens for endpoints with security requirements.
-func OapiAuthenticationFunc(jwtSecret string) openapi3filter.AuthenticationFunc {
+func OapiAuthenticationFunc(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) openapi3filter.AuthenticationFunc {
 	return func(ctx context.Context, input *openapi3filter.AuthenticationInput) error {
-		log := logger.FromContext(ctx)
-
 		// If no security requirements, allow the request
 		if input.SecurityScheme == nil {
 			return nil
@@ -67,35 +78,97 @@ func OapiAuthenticationFunc(jwtSecret string) openapi3filter.AuthenticationFunc 
 			return fmt.Errorf("unsupported security scheme: %s", input.SecurityScheme.Type)
 		}
 
-		// Extract token from Authorization header
-		authHeader := input.RequestValidationInput.Request.Header.Get("Authorization")
-		if authHeader == "" {
-			log.DebugContext(ctx, "missing authorization header")
-			return fmt.Errorf("authorization header required")
+		// Reuse the result of DropUnauthenticatedBody so the token is verified
+		// once and the body decision always matches the auth outcome.
+		result, ok := ctx.Value(authResultKey).(authResult)
+		if !ok {
+			result.claims, result.err = authenticateRequest(ctx, input.RequestValidationInput.Request, verifier, revoked)
 		}
-
-		// Extract bearer token
-		token, err := extractBearerToken(authHeader)
-		if err != nil {
-			log.DebugContext(ctx, "invalid authorization header", "error", err)
-			return fmt.Errorf("invalid authorization header format")
-		}
-
-		claims, err := validateUserToken(token, jwtSecret)
-		if err != nil {
-			log.DebugContext(ctx, "user token validation failed", "error", err)
-			if errors.Is(err, errInvalidTokenType) {
-				return errInvalidTokenType
-			}
-			return fmt.Errorf("invalid token")
+		if result.err != nil {
+			return result.err
 		}
 
 		// Update the request with the authenticated user context.
-		newCtx := contextWithUserClaims(ctx, claims)
+		newCtx := contextWithUserClaims(ctx, result.claims)
 		*input.RequestValidationInput.Request = *input.RequestValidationInput.Request.WithContext(newCtx)
 
 		return nil
 	}
+}
+
+const authResultKey contextKey = "auth_result"
+
+type authResult struct {
+	claims jwt.MapClaims
+	err    error
+}
+
+// DropUnauthenticatedBody empties the body of a request that carries no valid
+// user token. The OpenAPI validator reads the whole body before it calls the
+// authentication function, so an anonymous client could otherwise make the
+// server buffer an arbitrarily large upload only to get a 401. Every operation
+// that takes a body requires bearer auth, so the validator still rejects these
+// requests with the same 401.
+func DropUnauthenticatedBody(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil && r.Body != http.NoBody {
+				var result authResult
+				result.claims, result.err = authenticateRequest(r.Context(), r, verifier, revoked)
+				if result.err != nil {
+					r.Body = http.NoBody
+				}
+				r = r.WithContext(context.WithValue(r.Context(), authResultKey, result))
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// authenticateRequest validates the request's bearer token and returns its claims.
+func authenticateRequest(ctx context.Context, r *http.Request, verifier *jwtauth.Verifier, revoked *tokenrevocation.List) (jwt.MapClaims, error) {
+	log := logger.FromContext(ctx)
+
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" {
+		log.DebugContext(ctx, "missing authorization header")
+		return nil, fmt.Errorf("authorization header required")
+	}
+
+	token, err := extractBearerToken(authHeader)
+	if err != nil {
+		log.DebugContext(ctx, "invalid authorization header", "error", err)
+		return nil, fmt.Errorf("invalid authorization header format")
+	}
+
+	claims, secretSigned, err := validateUserToken(ctx, token, verifier, revoked)
+	if err != nil {
+		logTokenValidationFailure(ctx, log, err, r)
+		if errors.Is(err, errInvalidTokenType) {
+			return nil, errInvalidTokenType
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, context.Canceled
+		}
+		return nil, fmt.Errorf("invalid token")
+	}
+	if secretSigned {
+		// Bare /v2 is the registry root, like /v2/, but takes this path.
+		kind := jwtauth.KindAPI
+		if r.URL.Path == "/v2" {
+			kind = jwtauth.KindRegistry
+		}
+		recordUserToken(verifier, r, kind, claims)
+	}
+
+	return claims, nil
+}
+
+// recordUserToken records a request authenticated with a secret-signed user token.
+func recordUserToken(verifier *jwtauth.Verifier, r *http.Request, kind string, claims jwt.MapClaims) {
+	sub, _ := claims["sub"].(string)
+	_, hasPermissions := claims["permissions"]
+	verifier.RecordSecretSigned(r, kind, sub, hasPermissions)
 }
 
 // OapiErrorHandler creates a custom error handler for nethttp-middleware
@@ -110,6 +183,49 @@ func OapiErrorHandler(w http.ResponseWriter, message string, statusCode int) {
 		message)
 }
 
+// statusClientClosedRequest is the non-standard 499 status proxies use for a
+// request whose client went away before the response. It keeps such requests
+// from being counted as refused credentials.
+const statusClientClosedRequest = 499
+
+func writeClientClosedRequest(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusClientClosedRequest)
+	fmt.Fprint(w, `{"code":"client_closed_request","message":"request canceled"}`)
+}
+
+// OapiValidationErrorHandler writes the response for a request the OpenAPI
+// validator rejected, with the statuses and messages OapiErrorHandler gave as
+// the validator's ErrorHandler. It also sees the error and the request, so a
+// security requirement that failed only because the client went away is
+// answered with 499 and not 401.
+func OapiValidationErrorHandler(_ context.Context, err error, w http.ResponseWriter, r *http.Request, opts nethttpmiddleware.ErrorHandlerOpts) {
+	status, message := opts.StatusCode, err.Error()
+	switch {
+	case status == http.StatusUnauthorized && clientWentAway(r, err):
+		writeClientClosedRequest(w)
+		return
+	case errors.Is(err, routers.ErrMethodNotAllowed):
+		status = http.StatusMethodNotAllowed
+	}
+	if _, ok := err.(*openapi3filter.RequestError); ok {
+		// These are verbose and multi-line, with a usable message on the first.
+		message, _, _ = strings.Cut(message, "\n")
+	}
+	OapiErrorHandler(w, message, status)
+}
+
+// clientWentAway reports whether a failed security requirement is a check the
+// client's departure cut short: the token's verification was canceled, or the
+// validator could not read the body, which it does before it authenticates.
+func clientWentAway(r *http.Request, err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	var unread *openapi3filter.RequestError
+	return errors.As(err, &unread) && errors.Is(r.Context().Err(), context.Canceled)
+}
+
 // extractBearerToken extracts the token from "Bearer <token>" format
 func extractBearerToken(authHeader string) (string, error) {
 	parts := strings.SplitN(authHeader, " ", 2)
@@ -119,7 +235,7 @@ func extractBearerToken(authHeader string) (string, error) {
 
 	scheme := strings.ToLower(parts[0])
 	if scheme != "bearer" {
-		return "", fmt.Errorf("unsupported authorization scheme: %s", scheme)
+		return "", errors.New("unsupported authorization scheme")
 	}
 
 	return parts[1], nil
@@ -161,7 +277,7 @@ func extractTokenFromAuth(authHeader string) (string, string, error) {
 		}
 		return "", "", fmt.Errorf("empty credentials")
 	default:
-		return "", "", fmt.Errorf("unsupported authorization scheme: %s", scheme)
+		return "", "", errors.New("unsupported authorization scheme")
 	}
 }
 
@@ -235,13 +351,16 @@ func writeRegistryUnauthorized(w http.ResponseWriter, r *http.Request) {
 
 // validateRegistryToken validates a registry-scoped JWT token and checks repository access.
 // Returns the claims if valid, nil otherwise.
-func validateRegistryToken(tokenString, jwtSecret, requestPath, method string) (*RegistryTokenClaims, error) {
-	token, err := jwt.ParseWithClaims(tokenString, &RegistryTokenClaims{}, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(jwtSecret), nil
-	})
+func validateRegistryToken(ctx context.Context, tokenString string, verifier *jwtauth.Verifier, revoked *tokenrevocation.List, requestPath, method string) (*RegistryTokenClaims, error) {
+	if revoked.IsRevoked(tokenString) {
+		return nil, errTokenRevoked
+	}
+	// An access token is never a registry token. The caller verifies it once,
+	// as a user token.
+	if verifier.IsAccessToken(tokenString) {
+		return nil, fmt.Errorf("not a registry token")
+	}
+	token, err := verifier.ParseWithClaims(ctx, tokenString, &RegistryTokenClaims{})
 
 	if err != nil {
 		return nil, fmt.Errorf("parse token: %w", err)
@@ -305,41 +424,52 @@ func validateRegistryToken(tokenString, jwtSecret, requestPath, method string) (
 	return claims, nil
 }
 
-// validateUserToken validates a regular user JWT and rejects builder/registry tokens.
-func validateUserToken(tokenString, jwtSecret string) (jwt.MapClaims, error) {
+// validateUserToken validates a regular user JWT and rejects builder/registry
+// tokens. It also reports whether the token was signed with the server's secret.
+func validateUserToken(ctx context.Context, tokenString string, verifier *jwtauth.Verifier, revoked *tokenrevocation.List) (jwt.MapClaims, bool, error) {
+	if revoked.IsRevoked(tokenString) {
+		return nil, false, errTokenRevoked
+	}
 	claims := jwt.MapClaims{}
-	parsedToken, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(jwtSecret), nil
-	})
+	parsedToken, err := verifier.ParseWithClaims(ctx, tokenString, claims)
 
 	if err != nil {
-		return nil, fmt.Errorf("parse token: %w", err)
+		return nil, false, fmt.Errorf("parse token: %w", err)
 	}
 
 	if !parsedToken.Valid {
-		return nil, fmt.Errorf("invalid token")
+		return nil, false, fmt.Errorf("invalid token")
 	}
 
 	// Reject registry tokens - they should not be used for API authentication.
 	// Registry tokens have specific claims that user tokens don't have.
 	if _, hasRepos := claims["repos"]; hasRepos {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 	if _, hasScope := claims["scope"]; hasScope {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 	if _, hasBuildID := claims["build_id"]; hasBuildID {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 	// Also reject tokens with "builder-" prefix in subject as an extra safeguard.
 	if sub, ok := claims["sub"].(string); ok && strings.HasPrefix(sub, "builder-") {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 
-	return claims, nil
+	return claims, jwtauth.SecretSigned(parsedToken), nil
+}
+
+// logTokenValidationFailure logs revoked tokens at warn level so continued use
+// of a revoked credential is visible; other failures stay at debug.
+func logTokenValidationFailure(ctx context.Context, log *slog.Logger, err error, r *http.Request) {
+	if errors.Is(err, errTokenRevoked) {
+		log.WarnContext(ctx, "revoked token presented",
+			"path", r.URL.Path,
+			"remote_addr", r.RemoteAddr)
+		return
+	}
+	log.DebugContext(ctx, "user token validation failed", "error", err)
 }
 
 func contextWithUserClaims(ctx context.Context, claims jwt.MapClaims) context.Context {
@@ -355,7 +485,7 @@ func contextWithUserClaims(ctx context.Context, claims jwt.MapClaims) context.Co
 }
 
 // JwtAuth creates a chi middleware that validates JWT bearer tokens
-func JwtAuth(jwtSecret string) func(http.Handler) http.Handler {
+func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			log := logger.FromContext(r.Context())
@@ -379,22 +509,27 @@ func JwtAuth(jwtSecret string) func(http.Handler) http.Handler {
 					log.InfoContext(r.Context(), "registry request with auth header",
 						"path", r.URL.Path,
 						"method", r.Method,
-						"auth_type", strings.Split(authHeader, " ")[0],
 						"remote_addr", r.RemoteAddr)
 					token, authType, err := extractTokenFromAuth(authHeader)
 					if err == nil {
 						log.DebugContext(r.Context(), "extracted token for registry request", "auth_type", authType)
 
 						// Try to validate as a registry-scoped token
-						registryClaims, err := validateRegistryToken(token, jwtSecret, r.URL.Path, r.Method)
+						registryClaims, err := validateRegistryToken(r.Context(), token, verifier, revoked, r.URL.Path, r.Method)
 						if err == nil {
 							// Valid registry token - set build ID as user for audit trail
 							log.DebugContext(r.Context(), "registry token validated",
 								"build_id", registryClaims.BuildID,
 								"repos", registryClaims.Repositories,
 								"scope", registryClaims.Scope)
+							verifier.RecordSecretSigned(r, jwtauth.KindBuilder, registryClaims.Subject, len(registryClaims.Permissions) > 0)
 							ctx := context.WithValue(r.Context(), userIDKey, "builder-"+registryClaims.BuildID)
 							next.ServeHTTP(w, requestWithoutAuthorization(r, ctx))
+							return
+						}
+						if errors.Is(err, errTokenRevoked) {
+							logTokenValidationFailure(r.Context(), log, err, r)
+							writeRegistryUnauthorized(w, r)
 							return
 						}
 						log.DebugContext(r.Context(), "registry token validation failed", "error", err)
@@ -414,16 +549,38 @@ func JwtAuth(jwtSecret string) func(http.Handler) http.Handler {
 						}
 
 						// Fall back to regular user JWTs for direct registry access.
-						userClaims, err := validateUserToken(token, jwtSecret)
+						userClaims, secretSigned, err := validateUserToken(r.Context(), token, verifier, revoked)
 						if err == nil {
 							log.DebugContext(r.Context(), "user token validated for registry request",
 								"auth_type", authType,
 								"subject", userClaims["sub"])
 							ctx := contextWithUserClaims(r.Context(), userClaims)
+							// Tokens signed with the server's secret have always been able
+							// to push and pull whatever their permissions, and tokens in
+							// use rely on it, so only access tokens are held to theirs.
+							required := scopes.ImageRead
+							if r.Method == http.MethodDelete {
+								required = scopes.ImageDelete
+							} else if isWriteOperation(r.Method) {
+								required = scopes.ImageWrite
+							}
+							if verifier.IsAccessToken(token) && !scopes.HasScope(ctx, required) {
+								w.Header().Set("Content-Type", "application/json")
+								w.WriteHeader(http.StatusForbidden)
+								fmt.Fprintf(w, `{"errors":[{"code":"DENIED","message":"missing required scope: %s"}]}`, required)
+								return
+							}
+							if secretSigned {
+								recordUserToken(verifier, r, jwtauth.KindRegistry, userClaims)
+							}
 							next.ServeHTTP(w, requestWithoutAuthorization(r, ctx))
 							return
 						}
 						log.DebugContext(r.Context(), "user token validation failed for registry request", "error", err)
+						if errors.Is(err, context.Canceled) {
+							writeClientClosedRequest(w)
+							return
+						}
 					} else {
 						log.DebugContext(r.Context(), "failed to extract token", "error", err)
 					}
@@ -441,29 +598,13 @@ func JwtAuth(jwtSecret string) func(http.Handler) http.Handler {
 				return
 			}
 
-			// For non-registry paths, require Bearer token
-			if authHeader == "" {
-				log.DebugContext(r.Context(), "missing authorization header")
-				OapiErrorHandler(w, "authorization header required", http.StatusUnauthorized)
+			claims, err := authenticateRequest(r.Context(), r, verifier, revoked)
+			if errors.Is(err, context.Canceled) {
+				writeClientClosedRequest(w)
 				return
 			}
-
-			// Extract bearer token
-			token, err := extractBearerToken(authHeader)
 			if err != nil {
-				log.DebugContext(r.Context(), "invalid authorization header", "error", err)
-				OapiErrorHandler(w, "invalid authorization header format", http.StatusUnauthorized)
-				return
-			}
-
-			claims, err := validateUserToken(token, jwtSecret)
-			if err != nil {
-				log.DebugContext(r.Context(), "user token validation failed", "error", err)
-				if errors.Is(err, errInvalidTokenType) {
-					OapiErrorHandler(w, errInvalidTokenType.Error(), http.StatusUnauthorized)
-					return
-				}
-				OapiErrorHandler(w, "invalid token", http.StatusUnauthorized)
+				OapiErrorHandler(w, err.Error(), http.StatusUnauthorized)
 				return
 			}
 

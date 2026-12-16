@@ -20,7 +20,6 @@ set -e
 
 REPO="kernel/hypeman"
 BINARY_NAME="hypeman-api"
-UFFD_PAGER_BINARY_NAME="hypeman-uffd-pager"
 SERVICE_NAME="hypeman"
 
 # Colors for output (true color)
@@ -147,6 +146,8 @@ else
         SUDO="sudo"
     fi
     command -v systemctl >/dev/null 2>&1 || error "systemctl is required but not installed (systemd not available?)"
+    command -v mkfs.erofs >/dev/null 2>&1 || error \
+        "mkfs.erofs is required to convert OCI images into VM disks. On Ubuntu/Debian, install it with: sudo apt-get install erofs-utils"
 fi
 
 # Common checks
@@ -255,23 +256,17 @@ if [ -n "$BINARY_DIR" ]; then
         done
         cp "${BINARY_DIR}/config.example.darwin.yaml" "${TMP_DIR}/config.example.darwin.yaml"
     else
-        for f in "${BINARY_NAME}" "${UFFD_PAGER_BINARY_NAME}" "hypeman-token" "config.example.yaml"; do
+        for f in "${BINARY_NAME}" "hypeman-token" "config.example.yaml"; do
             [ -f "${BINARY_DIR}/${f}" ] || error "File ${f} not found in ${BINARY_DIR}"
         done
         cp "${BINARY_DIR}/config.example.yaml" "${TMP_DIR}/config.example.yaml"
     fi
 
     cp "${BINARY_DIR}/${BINARY_NAME}" "${TMP_DIR}/${BINARY_NAME}"
-    if [ "$OS" = "linux" ]; then
-        cp "${BINARY_DIR}/${UFFD_PAGER_BINARY_NAME}" "${TMP_DIR}/${UFFD_PAGER_BINARY_NAME}"
-    fi
     cp "${BINARY_DIR}/hypeman-token" "${TMP_DIR}/hypeman-token"
 
     # Make binaries executable
     chmod +x "${TMP_DIR}/${BINARY_NAME}"
-    if [ "$OS" = "linux" ]; then
-        chmod +x "${TMP_DIR}/${UFFD_PAGER_BINARY_NAME}"
-    fi
     chmod +x "${TMP_DIR}/hypeman-token"
 
     VERSION="custom (from binary)"
@@ -308,9 +303,6 @@ elif [ -n "$BRANCH" ]; then
         cp "config.example.yaml" "${TMP_DIR}/config.example.yaml"
     fi
     cp "bin/hypeman" "${TMP_DIR}/${BINARY_NAME}"
-    if [ "$OS" = "linux" ]; then
-        cp "bin/${UFFD_PAGER_BINARY_NAME}" "${TMP_DIR}/${UFFD_PAGER_BINARY_NAME}"
-    fi
 
     # Build hypeman-token (not included in make build)
     if ! go build -o "${TMP_DIR}/hypeman-token" ./cmd/gen-jwt >> "$BUILD_LOG" 2>&1; then
@@ -397,11 +389,6 @@ fi
 info "Installing ${BINARY_NAME} to ${INSTALL_DIR}..."
 $SUDO mkdir -p "$INSTALL_DIR"
 $SUDO install -m 755 "${TMP_DIR}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
-
-if [ "$OS" = "linux" ]; then
-    info "Installing ${UFFD_PAGER_BINARY_NAME} to ${INSTALL_DIR}..."
-    $SUDO install -m 755 "${TMP_DIR}/${UFFD_PAGER_BINARY_NAME}" "${INSTALL_DIR}/${UFFD_PAGER_BINARY_NAME}"
-fi
 
 # Install hypeman-token binary
 info "Installing hypeman-token to ${INSTALL_DIR}..."
@@ -596,42 +583,9 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=${DATA_DIR}
-# UFFD snapshot restore writes /run/hypeman/uffd/<ver>.env (read by the
-# ${SERVICE_NAME}-uffd@ pager via EnvironmentFile). ProtectSystem=strict makes
-# /run read-only, so grant a service-owned writable runtime dir; without it the
-# API crash-loops on "mkdir /run/hypeman: read-only file system" once the UFFD
-# snapshot memory backend is enabled.
-RuntimeDirectory=${SERVICE_NAME}
-RuntimeDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target
-EOF
-
-    $SUDO tee "${SYSTEMD_DIR}/${SERVICE_NAME}-uffd@.service" > /dev/null << EOF
-[Unit]
-Description=Hypeman UFFD Pager (%i)
-Documentation=https://github.com/kernel/hypeman
-After=network.target
-
-[Service]
-Type=simple
-Environment="HOME=${DATA_DIR}"
-Environment="HYPEMAN_UFFD_BINARY=${INSTALL_DIR}/${UFFD_PAGER_BINARY_NAME}"
-Environment="HYPEMAN_UFFD_DATA_DIR=${DATA_DIR}"
-Environment="HYPEMAN_UFFD_VERSION_KEY=%i"
-Environment="HYPEMAN_UFFD_CACHE_MAX_BYTES=4294967296"
-EnvironmentFile=-/run/hypeman/uffd/%i.env
-ExecStart=/bin/sh -c 'exec "\${HYPEMAN_UFFD_BINARY}" --data-dir "\${HYPEMAN_UFFD_DATA_DIR}" --version-key "\${HYPEMAN_UFFD_VERSION_KEY}" --cache-max-bytes "\${HYPEMAN_UFFD_CACHE_MAX_BYTES}"'
-Restart=on-failure
-RestartSec=5
-KillMode=process
-
-# Security hardening
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-ReadWritePaths=${DATA_DIR}
 EOF
 
     info "Reloading systemd..."
@@ -645,30 +599,80 @@ EOF
 fi
 
 # =============================================================================
-# Build builder image (macOS)
+# Build builder image (all platforms)
 # =============================================================================
+#
+# Source-to-image builds boot builder VMs from hypeman/builder:latest, and the
+# API's fallback for installed (non-source) services is to find that image in
+# the local Docker daemon (lib/builds/manager.go). Previously only the macOS
+# source-install path built it, so a Linux release install could never run
+# `hypeman build`: builder preparation retried forever and every build failed.
 
-if [ "$OS" = "darwin" ]; then
-    info "Attempting to build builder image..."
-    if command -v docker >/dev/null 2>&1; then
+if command -v docker >/dev/null 2>&1; then
+    # `docker` needs daemon access, which the invoking user may not have on
+    # Linux (not in the `docker` group); the rest of the script already
+    # escalates privileged operations through $SUDO, so do the same here
+    # rather than failing the one step this script exists to make work.
+    DOCKER="docker"
+    DOCKER_READY=1
+    if ! docker info >/dev/null 2>&1; then
+        if [ -n "$SUDO" ] && $SUDO docker info >/dev/null 2>&1; then
+            DOCKER="$SUDO docker"
+        else
+            # The binary is present but its daemon is not reachable (even with
+            # sudo). Decide that here rather than letting `docker build` fail
+            # later — for a release install that would first fetch the source
+            # tarball and only then fail on the same unreachable daemon.
+            DOCKER_READY=0
+        fi
+    fi
+    if [ "$DOCKER_READY" -eq 0 ]; then
+        warn "Docker is installed but its daemon is not accessible (even with sudo); skipping builder image build (hypeman build will not work until it exists)"
+    elif $DOCKER image inspect hypeman/builder:latest >/dev/null 2>&1; then
+        info "Builder image hypeman/builder:latest already present, skipping build"
+    else
+        info "Building builder image..."
         if [ -n "$BRANCH" ] && [ -d "${TMP_DIR}/hypeman" ]; then
             BUILD_CONTEXT="${TMP_DIR}/hypeman"
+        elif [ -n "$VERSION" ] && [ "${VERSION#v}" != "$VERSION" ]; then
+            # Release install: no source checkout on disk, so fetch the source
+            # for the exact installed version — the builder Dockerfile the API
+            # expects is part of the same tree.
+            info "Fetching source for ${VERSION} to build the builder image..."
+            if curl -fsSL "https://github.com/${REPO}/archive/refs/tags/${VERSION}.tar.gz" -o "${TMP_DIR}/hypeman-src.tar.gz" \
+                && mkdir -p "${TMP_DIR}/hypeman-src" \
+                && tar -xzf "${TMP_DIR}/hypeman-src.tar.gz" -C "${TMP_DIR}/hypeman-src" --strip-components=1; then
+                BUILD_CONTEXT="${TMP_DIR}/hypeman-src"
+            else
+                BUILD_CONTEXT=""
+                warn "Failed to fetch source for ${VERSION}; skipping builder image build"
+            fi
         else
             BUILD_CONTEXT=""
         fi
 
         if [ -n "$BUILD_CONTEXT" ] && [ -f "${BUILD_CONTEXT}/lib/builds/images/generic/Dockerfile" ]; then
-            if ! docker build -t hypeman/builder:latest -f "${BUILD_CONTEXT}/lib/builds/images/generic/Dockerfile" "$BUILD_CONTEXT" 2>/dev/null; then
-                warn "Failed to build builder image. You can build it later manually."
+            BUILDER_BUILD_LOG="${TMP_DIR}/builder-image-build.log"
+            if ! $DOCKER build -t hypeman/builder:latest -f "${BUILD_CONTEXT}/lib/builds/images/generic/Dockerfile" "$BUILD_CONTEXT" > "$BUILDER_BUILD_LOG" 2>&1; then
+                # TMP_DIR is removed by the EXIT trap, so print the captured output
+                # now rather than naming a log path that will not survive the install.
+                # To stdout, matching every other log dump in this script (the
+                # source-build path's `cat "$BUILD_LOG"`) and the warn above it, so
+                # the log cannot detach from its message or vanish under `2>/dev/null`.
+                warn "Failed to build builder image; docker build output follows:"
+                sed 's/^/    /' "$BUILDER_BUILD_LOG"
+                warn "Source builds will not work until it exists: docker build -t hypeman/builder:latest -f lib/builds/images/generic/Dockerfile <source checkout>"
             else
                 info "Builder image built successfully"
             fi
-        else
+        elif [ -z "$BUILD_CONTEXT" ]; then
             warn "Builder image Dockerfile not available. Build it manually: docker build -t hypeman/builder:latest -f lib/builds/images/generic/Dockerfile ."
+        else
+            warn "Builder image Dockerfile not found in source; build it manually: docker build -t hypeman/builder:latest -f lib/builds/images/generic/Dockerfile ."
         fi
-    else
-        warn "Docker not available, skipping builder image build"
     fi
+else
+    warn "Docker not available, skipping builder image build (hypeman build will not work without it)"
 fi
 
 if [ "$OS" = "darwin" ]; then
@@ -840,7 +844,6 @@ if [ "$OS" = "darwin" ]; then
     echo "  Logs:         ${DATA_DIR}/logs/hypeman.log"
 else
     echo "  API Binary:   ${INSTALL_DIR}/${BINARY_NAME}"
-    echo "  UFFD Pager:   ${INSTALL_DIR}/${UFFD_PAGER_BINARY_NAME}"
     echo "  CLI:          /usr/local/bin/hypeman"
     echo "  Token tool:   /usr/local/bin/hypeman-token"
     echo "  Server config: ${CONFIG_FILE}"

@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/kernel/hypeman/lib/paths"
@@ -63,6 +66,14 @@ type imageQuarantineManifest struct {
 	Image     ImageIdentity `json:"image"`
 	State     string        `json:"state"`
 	CreatedAt time.Time     `json:"created_at"`
+	// Layout records the storage layout quarantined so rollback and finalize
+	// restore/remove the same directory. Empty means a legacy claim written
+	// before the shared content-addressed layout existed.
+	Layout string `json:"layout,omitempty"`
+	// Legacy marks a content-layout claim that also hid a stale legacy digest
+	// directory, which would otherwise become visible again after the content
+	// directory moved away.
+	Legacy bool `json:"legacy,omitempty"`
 }
 
 func (m *manager) QuarantineImage(ctx context.Context, name, claimID string, guard ReferenceGuard) (*QuarantineClaim, error) {
@@ -95,8 +106,23 @@ func (m *manager) QuarantineImage(ctx context.Context, name, claimID string, gua
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if _, err := readMetadata(m.paths, identity.Repository, digestHex); err != nil {
+	layout := resolveImageLayout(m.paths, identity.Repository, digestHex)
+	if _, err := readMetadataAt(layout); err != nil {
 		return nil, err
+	}
+	// Shared content is referenced by tag symlinks under repository names. A
+	// quarantine only deletes tags in the requested repository, so refuse to
+	// move content another repository still references.
+	if layout.content {
+		refs, err := tagsForDigestAcrossRepositories(m.paths, digestHex)
+		if err != nil {
+			return nil, err
+		}
+		for _, tagRef := range refs {
+			if tagRef.repository != identity.Repository {
+				return nil, fmt.Errorf("%w: digest %s is also referenced by %s:%s", ErrInUse, identity.Digest, tagRef.repository, tagRef.tag)
+			}
+		}
 	}
 	if guard == nil {
 		return nil, errors.New("image quarantine requires a reference guard")
@@ -105,15 +131,36 @@ func (m *manager) QuarantineImage(ctx context.Context, name, claimID string, gua
 		return nil, err
 	}
 
+	layoutKind := "legacy"
+	if layout.content {
+		layoutKind = "content"
+	}
+	legacyPath := m.paths.ImageDigestDir(identity.Repository, digestHex)
+	hasLegacy := false
+	if layout.content {
+		if _, err := os.Stat(legacyPath); err == nil {
+			hasLegacy = true
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
 	token, err := randomToken()
 	if err != nil {
 		return nil, err
 	}
-	manifest := &imageQuarantineManifest{ClaimID: claimID, Token: token, Image: identity, State: QuarantineActive, CreatedAt: time.Now().UTC()}
+	manifest := &imageQuarantineManifest{
+		ClaimID:   claimID,
+		Token:     token,
+		Image:     identity,
+		State:     QuarantineActive,
+		CreatedAt: time.Now().UTC(),
+		Layout:    layoutKind,
+		Legacy:    hasLegacy,
+	}
 	if err := m.writeImageQuarantine(manifest); err != nil {
 		return nil, err
 	}
-	source := digestDir(m.paths, identity.Repository, digestHex)
+	source := layout.dir
 	payload := m.imageQuarantinePayload(claimID)
 	if err := os.Rename(source, payload); err != nil {
 		return nil, fmt.Errorf("quarantine image: %w", err)
@@ -121,10 +168,18 @@ func (m *manager) QuarantineImage(ctx context.Context, name, claimID string, gua
 	if err := syncDir(filepath.Dir(source)); err != nil {
 		return nil, fmt.Errorf("sync image repository: %w", err)
 	}
+	if hasLegacy {
+		if err := os.Rename(legacyPath, m.imageQuarantineLegacyPayload(claimID)); err != nil {
+			return nil, fmt.Errorf("quarantine legacy image: %w", err)
+		}
+		if err := syncDir(filepath.Dir(legacyPath)); err != nil {
+			return nil, fmt.Errorf("sync legacy image repository: %w", err)
+		}
+	}
 	if err := syncDir(m.imageQuarantineDir()); err != nil {
 		return nil, fmt.Errorf("sync image quarantine: %w", err)
 	}
-	m.refreshDiskUsageTotals()
+	m.layers.refreshDiskUsageTotals()
 	return imageClaim(manifest), nil
 }
 
@@ -144,8 +199,13 @@ func (m *manager) RollbackImageQuarantine(_ context.Context, claimID, token stri
 	if manifest.State != QuarantineActive {
 		return ErrClaimConflict
 	}
-	digestHex := manifest.Image.Digest[len("sha256:"):]
-	target := digestDir(m.paths, manifest.Image.Repository, digestHex)
+	if err := m.reconcileImageQuarantine(manifest); err != nil {
+		return err
+	}
+	if manifest.State == QuarantineFinalized {
+		return ErrClaimConflict
+	}
+	target := m.imageQuarantineTarget(manifest)
 	if _, err := os.Stat(target); err == nil {
 		return ErrClaimConflict
 	} else if !os.IsNotExist(err) {
@@ -160,11 +220,26 @@ func (m *manager) RollbackImageQuarantine(_ context.Context, claimID, token stri
 	if err := syncDir(filepath.Dir(target)); err != nil {
 		return err
 	}
+	if manifest.Layout == "content" && manifest.Legacy {
+		legacyPath := m.paths.ImageDigestDir(manifest.Image.Repository, manifest.Image.Digest[len("sha256:"):])
+		legacyPayload := m.imageQuarantineLegacyPayload(claimID)
+		if _, err := os.Stat(legacyPath); err == nil {
+			return ErrClaimConflict
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Rename(legacyPayload, legacyPath); err != nil {
+			return fmt.Errorf("restore legacy image: %w", err)
+		}
+		if err := syncDir(filepath.Dir(legacyPath)); err != nil {
+			return err
+		}
+	}
 	manifest.State = QuarantineRolledBack
 	if err := m.writeImageQuarantine(manifest); err != nil {
 		return err
 	}
-	m.refreshDiskUsageTotals()
+	m.layers.refreshDiskUsageTotals()
 	return nil
 }
 
@@ -184,6 +259,16 @@ func (m *manager) FinalizeImageQuarantine(ctx context.Context, claimID, token st
 	if manifest.State != QuarantineActive {
 		return ErrClaimConflict
 	}
+	if err := m.reconcileImageQuarantine(manifest); err != nil {
+		return err
+	}
+	if manifest.State == QuarantineFinalized {
+		return nil
+	}
+	if len(manifest.Image.Digest) <= len("sha256:") {
+		return fmt.Errorf("%w: invalid image digest %q", ErrInvalidName, manifest.Image.Digest)
+	}
+	digestHex := strings.TrimPrefix(manifest.Image.Digest, "sha256:")
 	if guard == nil {
 		return errors.New("image finalize requires a reference guard")
 	}
@@ -192,18 +277,57 @@ func (m *manager) FinalizeImageQuarantine(ctx context.Context, claimID, token st
 	if err := guard(ctx, manifest.Image); err != nil {
 		return err
 	}
-	digestHex := manifest.Image.Digest[len("sha256:"):]
-	if err := deleteTagsForDigest(m.paths, manifest.Image.Repository, digestHex); err != nil {
+	if _, err := os.Stat(m.imageQuarantineTarget(manifest)); err == nil {
+		return ErrClaimConflict
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.RemoveAll(m.imageQuarantinePayload(claimID)); err != nil {
+	payload := m.imageQuarantinePayload(claimID)
+	tags, err := tagsForDigest(m.paths, manifest.Image.Repository, digestHex)
+	if err != nil {
 		return err
+	}
+	if err := deleteTags(m.paths, manifest.Image.Repository, tags); err != nil {
+		return err
+	}
+	tagsToClean := append([]string(nil), tags...)
+	if meta, err := readMetadataFromPayload(payload); err == nil {
+		if meta.RequestedTag != "" {
+			tagsToClean = append(tagsToClean, meta.RequestedTag)
+		}
+		for _, claim := range meta.TagClaims {
+			if claim.Repository == manifest.Image.Repository && claim.Tag != "" {
+				tagsToClean = append(tagsToClean, claim.Tag)
+			}
+		}
+	}
+	for _, tag := range tagsToClean {
+		m.forgetTagState(manifest.Image.Repository, tag)
+	}
+	if err := m.cancelPendingTags(manifest.Image.Repository, tagsToClean); err != nil {
+		return fmt.Errorf("cancel pending image tags: %w", err)
+	}
+	if err := os.RemoveAll(payload); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(m.imageQuarantineLegacyPayload(claimID)); err != nil {
+		return err
+	}
+	if manifest.Layout == "content" {
+		if err := os.RemoveAll(m.paths.ImageDigestDir(manifest.Image.Repository, digestHex)); err != nil {
+			return err
+		}
 	}
 	if err := syncDir(m.imageQuarantineDir()); err != nil {
 		return err
 	}
+	m.clearRequestedDigest(digestHex)
 	manifest.State = QuarantineFinalized
-	return m.writeImageQuarantine(manifest)
+	if err := m.writeImageQuarantine(manifest); err != nil {
+		return err
+	}
+	m.layers.refreshDiskUsageTotals()
+	return nil
 }
 
 func (m *manager) ListImageQuarantines(_ context.Context) ([]QuarantineClaim, error) {
@@ -241,6 +365,9 @@ func (m *manager) imageQuarantineDir() string {
 func (m *manager) imageQuarantinePayload(id string) string {
 	return filepath.Join(m.imageQuarantineDir(), id+".payload")
 }
+func (m *manager) imageQuarantineLegacyPayload(id string) string {
+	return filepath.Join(m.imageQuarantineDir(), id+".legacy")
+}
 func (m *manager) imageQuarantineManifest(id string) string {
 	return filepath.Join(m.imageQuarantineDir(), id+".json")
 }
@@ -266,8 +393,36 @@ func (m *manager) reconcileImageQuarantine(manifest *imageQuarantineManifest) er
 	if manifest.State != QuarantineActive {
 		return nil
 	}
-	digestHex := manifest.Image.Digest[len("sha256:"):]
-	_, sourceErr := os.Stat(digestDir(m.paths, manifest.Image.Repository, digestHex))
+	if manifest.Layout == "content" && manifest.Legacy {
+		legacyHex := strings.TrimPrefix(manifest.Image.Digest, "sha256:")
+		legacyPath := m.paths.ImageDigestDir(manifest.Image.Repository, legacyHex)
+		legacyPayload := m.imageQuarantineLegacyPayload(manifest.ClaimID)
+		_, legacyErr := os.Stat(legacyPath)
+		_, legacyPayloadErr := os.Stat(legacyPayload)
+		legacyExists, legacyPayloadExists := legacyErr == nil, legacyPayloadErr == nil
+		if legacyErr != nil && !os.IsNotExist(legacyErr) {
+			return legacyErr
+		}
+		if legacyPayloadErr != nil && !os.IsNotExist(legacyPayloadErr) {
+			return legacyPayloadErr
+		}
+		switch {
+		case legacyExists && !legacyPayloadExists:
+			if err := os.Rename(legacyPath, legacyPayload); err != nil {
+				return fmt.Errorf("resume legacy image quarantine: %w", err)
+			}
+			if err := syncDir(filepath.Dir(legacyPath)); err != nil {
+				return err
+			}
+			if err := syncDir(m.imageQuarantineDir()); err != nil {
+				return err
+			}
+		case legacyExists && legacyPayloadExists:
+			return ErrClaimConflict
+		}
+	}
+	source := m.imageQuarantineTarget(manifest)
+	_, sourceErr := os.Stat(source)
 	_, payloadErr := os.Stat(m.imageQuarantinePayload(manifest.ClaimID))
 	sourceExists, payloadExists := sourceErr == nil, payloadErr == nil
 	if sourceErr != nil && !os.IsNotExist(sourceErr) {
@@ -280,14 +435,21 @@ func (m *manager) reconcileImageQuarantine(manifest *imageQuarantineManifest) er
 	case sourceExists && !payloadExists:
 		// The durable manifest is the rename intent. A crash after persisting it
 		// but before rename resumes quarantine.
-		if err := os.Rename(digestDir(m.paths, manifest.Image.Repository, digestHex), m.imageQuarantinePayload(manifest.ClaimID)); err != nil {
+		if err := os.Rename(source, m.imageQuarantinePayload(manifest.ClaimID)); err != nil {
 			return fmt.Errorf("resume quarantine image: %w", err)
 		}
-		if err := syncDir(filepath.Dir(digestDir(m.paths, manifest.Image.Repository, digestHex))); err != nil {
+		if err := syncDir(filepath.Dir(source)); err != nil {
 			return err
 		}
 		return syncDir(m.imageQuarantineDir())
 	case !sourceExists && !payloadExists:
+		if manifest.Layout == "content" && manifest.Legacy {
+			if _, err := os.Stat(m.imageQuarantineLegacyPayload(manifest.ClaimID)); err == nil {
+				return nil
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
 		manifest.State = QuarantineFinalized
 		return m.writeImageQuarantine(manifest)
 	case sourceExists && payloadExists:
@@ -295,6 +457,127 @@ func (m *manager) reconcileImageQuarantine(manifest *imageQuarantineManifest) er
 	default:
 		return nil
 	}
+}
+
+// imageQuarantineTarget resolves the directory a claim moved. Manifests written
+// before the shared content layout existed have no Layout; prefer whichever
+// candidate currently exists, and default to the legacy path they used.
+func (m *manager) imageQuarantineTarget(manifest *imageQuarantineManifest) string {
+	digestHex := strings.TrimPrefix(manifest.Image.Digest, "sha256:")
+	content := m.paths.ImageContentDir(digestHex)
+	legacy := m.paths.ImageDigestDir(manifest.Image.Repository, digestHex)
+	switch manifest.Layout {
+	case "content":
+		return content
+	case "legacy":
+		return legacy
+	}
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	if _, err := os.Stat(content); err == nil {
+		return content
+	}
+	return legacy
+}
+
+type imageTagRef struct {
+	repository string
+	tag        string
+}
+
+// tagsForDigestAcrossRepositories lists every tag symlink resolving to digest
+// in both the new repository-tag layout and the legacy layout.
+func tagsForDigestAcrossRepositories(p *paths.Paths, digestHex string) ([]imageTagRef, error) {
+	var out []imageTagRef
+	seen := make(map[string]struct{})
+	add := func(repository, tag string) {
+		if repository == "" || repository == "." || tag == "" {
+			return
+		}
+		key := repository + ":" + tag
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		if resolved, err := resolveTag(p, repository, tag); err == nil && resolved == digestHex {
+			out = append(out, imageTagRef{repository: repository, tag: tag})
+		}
+	}
+	newRoot := p.ImageRepositoriesDir()
+	if err := filepath.WalkDir(newRoot, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if entry.IsDir() || entry.Type()&os.ModeSymlink == 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(newRoot, path)
+		if err != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		dir := pathpkg.Dir(rel)
+		if dir == "." || dir == "" {
+			return nil
+		}
+		add(dir, pathpkg.Base(rel))
+		return nil
+	}); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("walk repository tags: %w", err)
+	}
+	imagesDir := p.ImagesDir()
+	if err := filepath.WalkDir(imagesDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if path == imagesDir {
+			return nil
+		}
+		rel, err := filepath.Rel(imagesDir, path)
+		if err != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		top := strings.SplitN(rel, "/", 2)[0]
+		if entry.IsDir() {
+			switch top {
+			case "content", "layers", "repositories", ".quarantine":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink == 0 {
+			return nil
+		}
+		dir := pathpkg.Dir(rel)
+		if dir == "." || dir == "" {
+			return nil
+		}
+		add(dir, pathpkg.Base(rel))
+		return nil
+	}); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("walk legacy repository tags: %w", err)
+	}
+	return out, nil
+}
+
+func readMetadataFromPayload(payloadDir string) (*imageMetadata, error) {
+	data, err := os.ReadFile(filepath.Join(payloadDir, "metadata.json"))
+	if err != nil {
+		return nil, err
+	}
+	var meta imageMetadata
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
 }
 func imageClaim(m *imageQuarantineManifest) *QuarantineClaim {
 	return &QuarantineClaim{ClaimID: m.ClaimID, Token: m.Token, Image: m.Image, State: m.State, CreatedAt: m.CreatedAt}

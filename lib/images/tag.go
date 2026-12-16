@@ -28,6 +28,9 @@ func (m *manager) TagImage(ctx context.Context, source, target string) (*Image, 
 	if err != nil {
 		return nil, err
 	}
+	if meta.MacOS != nil && sourceRef.Repository() != targetRef.Repository() {
+		return nil, fmt.Errorf("%w: cross-repository promotion of macOS bundles is not implemented", ErrInvalidPlatform)
+	}
 	if err := m.cancelPendingTag(targetRef.Repository(), targetRef.Tag()); err != nil {
 		return nil, fmt.Errorf("cancel pending image tag: %w", err)
 	}
@@ -92,7 +95,7 @@ func (m *manager) cleanupReplacedTag(ref *NormalizedRef, previousDigest, digestH
 	if err := removeDigestIfUnreferenced(m.paths, ref.Repository(), previousDigest, true); err != nil {
 		slog.Warn("failed to collect replaced image content", "repository", ref.Repository(), "digest", previousDigest, "error", err)
 	}
-	m.refreshDiskUsageTotals()
+	m.layers.refreshDiskUsageTotals()
 }
 
 func parseTagReferences(source, target string) (*NormalizedRef, *NormalizedRef, error) {

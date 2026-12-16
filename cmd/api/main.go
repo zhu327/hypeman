@@ -8,8 +8,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,22 +25,24 @@ import (
 	"github.com/kernel/hypeman"
 	"github.com/kernel/hypeman/cmd/api/api"
 	"github.com/kernel/hypeman/cmd/api/config"
+	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/devices"
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor/qemu"
 	"github.com/kernel/hypeman/lib/imageretention"
 	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/instances"
+	"github.com/kernel/hypeman/lib/jwtauth"
 	loglib "github.com/kernel/hypeman/lib/logger"
 	mw "github.com/kernel/hypeman/lib/middleware"
+	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/oapi"
 	"github.com/kernel/hypeman/lib/ocicachegc"
 	"github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
-	"github.com/kernel/hypeman/lib/providers"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/scopes"
-	"github.com/kernel/hypeman/lib/uffdgraduate"
+	"github.com/kernel/hypeman/lib/tokenrevocation"
 	"github.com/kernel/hypeman/lib/vmm"
 	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 	"github.com/riandyrn/otelchi"
@@ -70,6 +74,25 @@ func main() {
 
 func metricsServerAddress(cfg *config.Config) string {
 	return net.JoinHostPort(cfg.Metrics.ListenAddress, strconv.Itoa(cfg.Metrics.Port))
+}
+
+// guestNetworks returns the networks guests get addresses from.
+func guestNetworks(cfg *config.Config) []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, subnet := range network.GuestSubnets(cfg) {
+		if prefix, err := netip.ParsePrefix(subnet); err == nil {
+			prefixes = append(prefixes, prefix.Masked())
+		}
+	}
+	return prefixes
+}
+
+// apiHostnames returns the public hostname of the API, if it has one.
+func apiHostnames(cfg config.APIConfig) []string {
+	if cfg.Hostname == "" {
+		return nil
+	}
+	return []string{cfg.Hostname}
 }
 
 func newMetricsServer(addr string, handler http.Handler) *http.Server {
@@ -159,32 +182,6 @@ func startOCICacheGC(grp *errgroup.Group, ctx context.Context, runner ociCacheGC
 	return true
 }
 
-func configureUFFDGraduationController(cfg *config.Config, instanceManager instances.Manager, logger *slog.Logger) (*uffdgraduate.Controller, error) {
-	g := cfg.Hypervisor.FirecrackerUFFDGraduation
-	if !g.Enabled {
-		return nil, nil
-	}
-	minSessionAge, err := time.ParseDuration(g.MinSessionAge)
-	if err != nil {
-		return nil, fmt.Errorf("invalid hypervisor.firecracker_uffd_graduation.min_session_age %q: %w", g.MinSessionAge, err)
-	}
-	scanInterval, err := time.ParseDuration(g.ScanInterval)
-	if err != nil {
-		return nil, fmt.Errorf("invalid hypervisor.firecracker_uffd_graduation.scan_interval %q: %w", g.ScanInterval, err)
-	}
-	completionTimeout, err := time.ParseDuration(g.CompletionTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("invalid hypervisor.firecracker_uffd_graduation.completion_timeout %q: %w", g.CompletionTimeout, err)
-	}
-	return providers.ProvideUFFDGraduationController(instanceManager, uffdgraduate.Config{
-		Enabled:           true,
-		MinSessionAge:     minSessionAge,
-		MaxConcurrent:     g.MaxConcurrent,
-		ScanInterval:      scanInterval,
-		CompletionTimeout: completionTimeout,
-	}, logger), nil
-}
-
 func run() error {
 	startupStarted := time.Now()
 	slog.Info("starting hypeman initialization")
@@ -200,6 +197,9 @@ func run() error {
 	// Validate configuration before proceeding
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
+	}
+	if err := lockDataDir(cfg.DataDir); err != nil {
+		return fmt.Errorf("lock data directory %q: %w", cfg.DataDir, err)
 	}
 
 	// Configure GPU profile cache TTL
@@ -258,7 +258,7 @@ func run() error {
 	// Initialize app with wire
 	appInitializationStarted := time.Now()
 	slog.Info("initializing application dependencies")
-	app, cleanup, err := initializeApp()
+	app, cleanup, err := initializeApp(cfg)
 	if err != nil {
 		return fmt.Errorf("initialize application: %w", err)
 	}
@@ -307,9 +307,33 @@ func run() error {
 		logger.Info("OpenTelemetry push disabled; Prometheus pull metrics remain available")
 	}
 
-	// Validate JWT secret is configured
-	if app.Config.JwtSecret == "" {
-		logger.Warn("JWT_SECRET not configured - API authentication will fail")
+	jwtVerifier, err := jwtauth.NewVerifier(app.Config.JwtSecret, app.Config.JwtVerificationSecrets, otelProvider.Meter)
+	if err != nil {
+		return fmt.Errorf("initialize JWT verifier: %w", err)
+	}
+	accessTokens, err := accesstoken.New(app.Config.OAuth, accesstoken.NewFileKeyStore(paths.New(app.Config.DataDir).OAuthKeysDir(), logger), logger)
+	if err != nil {
+		return fmt.Errorf("initialize OAuth access tokens: %w", err)
+	}
+	if accessTokens.Enabled() {
+		logger.Info("accepting access tokens from authorization servers", "authorization_servers", len(app.Config.OAuth.AuthorizationServers), "audiences", app.Config.OAuth.Audiences)
+		jwtVerifier = jwtVerifier.WithAccessTokens(accessTokens)
+	}
+	callers, err := jwtauth.NewCallers(otelProvider.Meter, jwtauth.CallersConfig{
+		GuestNetworks: guestNetworks(app.Config),
+		Hostnames:     apiHostnames(app.Config.API),
+		Details:       app.Config.JwtCallerDetails,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize secret-signed token metrics: %w", err)
+	}
+	jwtVerifier = jwtVerifier.WithCallers(callers)
+	revokedTokens, err := tokenrevocation.New(app.Config.RevokedTokenHashes)
+	if err != nil {
+		return fmt.Errorf("invalid revoked_token_hashes: %w", err)
+	}
+	if revokedTokens.Len() > 0 {
+		logger.Info("API token revocation list loaded", "revoked_tokens", revokedTokens.Len())
 	}
 
 	// Verify hypervisor access (KVM on Linux, Virtualization.framework on macOS)
@@ -335,18 +359,20 @@ func run() error {
 
 	// Ensure system files (kernel, initrd) exist before starting server
 	logger.Info("Ensuring system files...")
-	if err := app.SystemManager.EnsureSystemFiles(app.Ctx); err != nil {
-		logger.Error("failed to ensure system files", "error", err)
-		os.Exit(1)
+	if !cfg.MacOSOnly {
+		if err := app.SystemManager.EnsureSystemFiles(app.Ctx); err != nil {
+			logger.Error("failed to ensure system files", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		logger.Info("macOS-only mode: skipping Linux kernel/initrd downloads")
 	}
 	kernelVer := app.SystemManager.GetDefaultKernelVersion()
 	logger.Info("System files ready",
 		"kernel", kernelVer)
 
 	// Initialize network manager (creates default network if needed)
-	// Get instance IDs that might have a running VMM for TAP cleanup safety.
-	// Include Unknown state: we couldn't confirm their state, but they might still
-	// have a running VMM. Better to leave a stale TAP than crash a running VM.
+	// Preserve TAPs for running, paused, and potentially live VMMs.
 	var preserveTAPs []string
 	allInstances, err := app.InstanceManager.ListInstances(app.Ctx, nil)
 	if err != nil {
@@ -355,13 +381,7 @@ func run() error {
 		logger.Warn("failed to list instances for TAP cleanup, skipping cleanup", "error", err)
 		preserveTAPs = nil
 	} else {
-		// Initialize to empty slice (not nil) so cleanup runs even with no running VMs
-		preserveTAPs = []string{}
-		for _, inst := range allInstances {
-			if inst.State == instances.StateRunning || inst.State == instances.StateInitializing || inst.State == instances.StateUnknown {
-				preserveTAPs = append(preserveTAPs, inst.Id)
-			}
-		}
+		preserveTAPs = instances.TAPPreserveIDs(allInstances)
 	}
 	logger.Info("Initializing network manager...")
 	if err := app.NetworkManager.Initialize(app.Ctx, preserveTAPs); err != nil {
@@ -446,7 +466,7 @@ func run() error {
 		middleware.Recoverer,
 		mw.InjectLogger(logger),
 		mw.AccessLogger(accessLogger),
-		mw.JwtAuth(app.Config.JwtSecret),
+		mw.JwtAuth(jwtVerifier, revokedTokens),
 		scopes.RequireScope(scopes.InstanceWrite),
 		mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
 	).Get("/instances/{id}/exec", app.ApiService.ExecHandler)
@@ -458,7 +478,7 @@ func run() error {
 		middleware.Recoverer,
 		mw.InjectLogger(logger),
 		mw.AccessLogger(accessLogger),
-		mw.JwtAuth(app.Config.JwtSecret),
+		mw.JwtAuth(jwtVerifier, revokedTokens),
 		scopes.RequireScope(scopes.InstanceWrite),
 		mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
 	).Get("/instances/{id}/cp", app.ApiService.CpHandler)
@@ -467,7 +487,7 @@ func run() error {
 	// This validates that token requests from builder VMs are for their authorized repos only
 	// Create token handler for Docker Registry Token Authentication
 	// All clients must provide explicit credentials (Basic or Bearer auth with JWT)
-	tokenHandler := registry.NewTokenHandler(app.Config.JwtSecret)
+	tokenHandler := registry.NewTokenHandler(jwtVerifier, revokedTokens)
 
 	// OCI Distribution registry endpoints for image push (outside OpenAPI spec)
 	r.Route("/v2", func(r chi.Router) {
@@ -479,7 +499,7 @@ func run() error {
 		}
 		r.Use(mw.InjectLogger(logger))
 		r.Use(mw.AccessLogger(accessLogger))
-		r.Use(mw.JwtAuth(app.Config.JwtSecret))
+		r.Use(mw.JwtAuth(jwtVerifier, revokedTokens))
 
 		// Token endpoint for Docker Registry Token Authentication
 		// This is called by clients (like BuildKit) after receiving a 401 with WWW-Authenticate
@@ -525,13 +545,19 @@ func run() error {
 		// even though the build is still running.
 		r.Use(timeoutNonStreamingRequests(60 * time.Second))
 
+		// Record sent create fields before the validator fills in Linux defaults.
+		if runtime.GOOS == "darwin" {
+			r.Use(api.RecordCreateFields)
+		}
+
 		// OpenAPI request validation with authentication
 		validatorOptions := &nethttpmiddleware.Options{
 			Options: openapi3filter.Options{
-				AuthenticationFunc: mw.OapiAuthenticationFunc(app.Config.JwtSecret),
+				AuthenticationFunc: mw.OapiAuthenticationFunc(jwtVerifier, revokedTokens),
 			},
-			ErrorHandler: mw.OapiErrorHandler,
+			ErrorHandlerWithOpts: mw.OapiValidationErrorHandler,
 		}
+		r.Use(mw.DropUnauthenticatedBody(jwtVerifier, revokedTokens))
 		r.Use(nethttpmiddleware.OapiRequestValidatorWithOptions(spec, validatorOptions))
 
 		// Scoped permissions — enforce per-route scope requirements
@@ -547,7 +573,7 @@ func run() error {
 		// Mount API routes (authentication now handled by validation middleware)
 		oapi.HandlerWithOptions(strictHandler, oapi.ChiServerOptions{
 			BaseRouter:  r,
-			Middlewares: []oapi.MiddlewareFunc{api.NormalizeOptionalStandbyBody},
+			Middlewares: []oapi.MiddlewareFunc{api.NormalizeOptionalBody},
 		})
 	})
 
@@ -571,9 +597,16 @@ func run() error {
 	r.Get("/swagger", api.SwaggerUIHandler)
 
 	// Create HTTP server
+	// ReadHeaderTimeout and IdleTimeout bound sockets that never finish (or never
+	// start) a request; without them half-open connections are held forever.
+	// ReadTimeout is intentionally unset: it caps the whole request body read and
+	// would abort legitimate multi-gigabyte image pushes and streaming responses.
 	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%s", app.Config.Port),
-		Handler: r,
+		Addr:              net.JoinHostPort(app.Config.ListenAddress, app.Config.Port),
+		Handler:           r,
+		ConnContext:       jwtauth.ConnContext,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	metricsAddr := metricsServerAddress(cfg)
@@ -616,16 +649,16 @@ func run() error {
 		)
 	}
 
-	// Start builders manager (reconcile builder state, idle reaper)
-	if err := app.BuilderManager.Start(gctx); err != nil {
-		logger.Error("failed to start builders manager", "error", err)
-		return err
-	}
-
-	// Start build manager background services (vsock handler for builder VMs)
-	if err := app.BuildManager.Start(gctx); err != nil {
-		logger.Error("failed to start build manager", "error", err)
-		return err
+	if !cfg.MacOSOnly {
+		// Linux builder VMs and their guest-agent service are not part of macOS-only mode.
+		if err := app.BuilderManager.Start(gctx); err != nil {
+			logger.Error("failed to start builders manager", "error", err)
+			return err
+		}
+		if err := app.BuildManager.Start(gctx); err != nil {
+			logger.Error("failed to start build manager", "error", err)
+			return err
+		}
 	}
 
 	grp.Go(func() error {
@@ -642,16 +675,6 @@ func run() error {
 		})
 	}
 
-	uffdGraduationController, err := configureUFFDGraduationController(app.Config, app.InstanceManager, logger)
-	if err != nil {
-		return err
-	}
-	if uffdGraduationController != nil {
-		grp.Go(func() error {
-			logger.Info("starting uffd graduation controller")
-			return uffdGraduationController.Run(gctx)
-		})
-	}
 	if app.HealthCheckController != nil {
 		grp.Go(func() error {
 			logger.Info("starting health check controller")
@@ -668,6 +691,14 @@ func run() error {
 		grp.Go(func() error {
 			logger.Info("starting restart policy controller")
 			return restartController.StartRestartPolicyController(gctx)
+		})
+	}
+	if startupController, ok := app.InstanceManager.(interface {
+		StartMacOSAgentStartupController(context.Context) error
+	}); ok && runtime.GOOS == "darwin" {
+		grp.Go(func() error {
+			logger.Info("starting macOS agent startup controller")
+			return startupController.StartMacOSAgentStartupController(gctx)
 		})
 	}
 	if ttlReaper, ok := app.InstanceManager.(interface {

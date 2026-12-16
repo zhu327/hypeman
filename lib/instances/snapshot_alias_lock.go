@@ -107,6 +107,11 @@ func (m *manager) copySnapshotGuestDirectoryForFork(ctx context.Context, snapsho
 		retErr = fmt.Errorf("prepare snapshot memory for fork: %w", err)
 		return retErr
 	}
+	if err := m.refreshSnapshotArtifactDigest(snapshotID); err != nil {
+		readyDone(err)
+		retErr = fmt.Errorf("refresh snapshot artifact checksum: %w", err)
+		return retErr
+	}
 	readyDone(nil)
 
 	_, cloneDone := m.startLifecycleStep(ctx, "instances.snapshot.copy_guest_directory.clone",

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -27,24 +28,39 @@ const (
 	defaultRegistry      = "127.0.0.1:5001"
 	registryName         = "hypeman-ci-registry"
 	initrdBuildRetention = 2 * time.Hour
+	// rateLimitBudget bounds how long prewarm waits out registry rate limits
+	// (HTTP 429), counted from the first one.
+	rateLimitBudget = 30 * time.Minute
+	// exitRateLimited tells the CI retry loop that another attempt would only
+	// wait on the same rate limit again.
+	exitRateLimited = 2
 )
+
+var rateLimitDeadline time.Time
 
 // prewarmImage is a source image to mirror into the local registry. Platform
 // is empty for host-platform images and set explicitly to mirror a specific
 // variant (e.g. linux/amd64 for Rosetta emulation tests on an arm64 host).
+// LinuxOnly skips the image on other hosts, for tests that need /dev/kvm.
 type prewarmImage struct {
-	Source   string
-	Platform string
+	Source    string
+	Platform  string
+	LinuxOnly bool
 }
 
 var defaultImages = []prewarmImage{
 	{Source: "docker.io/library/alpine:latest"},
 	{Source: "docker.io/library/alpine:3.18"},
+	// Keep in sync with alpineBaseImage in lib/system/initrd.go.
+	{Source: "docker.io/library/alpine:3.22"},
 	{Source: "docker.io/library/debian:12-slim"},
 	{Source: "docker.io/library/nginx:alpine"},
 	// Keep in sync with redisEntrypointEnvImage in lib/instances tests.
 	{Source: "docker.io/bitnamilegacy/redis:7.2.5-debian-12-r0"},
-	{Source: "docker.io/jrei/systemd-ubuntu:22.04"},
+	// amd64-only upstream; TestSystemdMode needs /dev/kvm.
+	{Source: "docker.io/jrei/systemd-ubuntu:22.04", LinuxOnly: true},
+	// Keep in sync with nestedDockerImage in integration/nested_docker_test.go.
+	{Source: "docker.io/library/docker:28.5.2-dind", LinuxOnly: true},
 	// amd64-only mirror for the Rosetta x86 image E2E (single-platform manifest;
 	// see toLocalRegistryRef for why it must be the only mirror of this tag).
 	{Source: "docker.io/library/alpine:3.19", Platform: "linux/amd64"},
@@ -73,7 +89,7 @@ type prewarmManifest struct {
 }
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute+rateLimitBudget)
 	defer cancel()
 
 	prewarmDir := envOr("HYPEMAN_TEST_PREWARM_DIR", defaultPrewarmDir())
@@ -115,7 +131,14 @@ func main() {
 	}
 
 	for _, img := range imagesToWarm {
+		if img.LinuxOnly && runtime.GOOS != "linux" {
+			continue
+		}
 		entry, err := ensureMirroredImage(ctx, inspectClient, registry, img)
+		if errors.Is(err, images.ErrRateLimited) {
+			fmt.Fprintf(os.Stderr, "prewarm image %s: %v\n", img.Source, err)
+			os.Exit(exitRateLimited)
+		}
 		if err != nil {
 			fatalf("prewarm image %s: %v", img.Source, err)
 		}
@@ -230,10 +253,7 @@ func ensureMirroredImage(ctx context.Context, inspector *images.OCIClient, regis
 		return manifestImage{Source: img.Source, LocalRef: localRef, Digest: digest, CacheHit: true}, nil
 	}
 
-	res, err := images.MirrorBaseImage(ctx, "http://"+registry, images.MirrorRequest{
-		SourceImage: img.Source,
-		Platform:    img.Platform,
-	}, nil)
+	res, err := mirrorImage(ctx, registry, img)
 	if err != nil {
 		return manifestImage{}, err
 	}
@@ -243,6 +263,37 @@ func ensureMirroredImage(ctx context.Context, inspector *images.OCIClient, regis
 		digest = res.Digest
 	}
 	return manifestImage{Source: img.Source, LocalRef: localRef, Digest: digest, CacheHit: false}, nil
+}
+
+// mirrorImage mirrors img into the local registry, backing off and retrying
+// while the source registry rate limits until rateLimitBudget runs out. Other
+// errors are returned immediately.
+func mirrorImage(ctx context.Context, registry string, img prewarmImage) (*images.MirrorResult, error) {
+	backoff := 30 * time.Second
+	for {
+		res, err := images.MirrorBaseImage(ctx, "http://"+registry, images.MirrorRequest{
+			SourceImage: img.Source,
+			Platform:    img.Platform,
+		}, nil)
+		if !errors.Is(err, images.ErrRateLimited) {
+			return res, err
+		}
+		if rateLimitDeadline.IsZero() {
+			rateLimitDeadline = time.Now().Add(rateLimitBudget)
+		}
+		wait := min(backoff, time.Until(rateLimitDeadline))
+		if wait <= 0 {
+			return nil, err
+		}
+		fmt.Printf("prewarm image %s rate limited, retrying in %s\n", img.Source, wait.Round(time.Second))
+		select {
+		case <-ctx.Done():
+			// Still rate limited: return that error so main exits with exitRateLimited.
+			return nil, err
+		case <-time.After(wait):
+		}
+		backoff = min(2*backoff, 5*time.Minute)
+	}
 }
 
 // toLocalRegistryRef maps a source image to its local-registry reference.

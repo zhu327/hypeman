@@ -2,6 +2,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
+	"github.com/kernel/hypeman/lib/tokenrevocation"
 )
 
 // TokenResponse is the response from the /v2/token endpoint per Docker Registry Token spec.
@@ -43,14 +46,16 @@ type TokenErrorResponse struct {
 // TokenHandler handles /v2/token requests implementing Docker Registry Token Authentication.
 // This endpoint is called by Docker/BuildKit clients after receiving a 401 with WWW-Authenticate.
 type TokenHandler struct {
-	jwtSecret string
+	verifier *jwtauth.Verifier
+	revoked  *tokenrevocation.List
 }
 
 // NewTokenHandler creates a new token endpoint handler.
 // All clients must provide explicit credentials (Basic or Bearer auth with JWT).
-func NewTokenHandler(jwtSecret string) *TokenHandler {
+func NewTokenHandler(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) *TokenHandler {
 	return &TokenHandler{
-		jwtSecret: jwtSecret,
+		verifier: verifier,
+		revoked:  revoked,
 	}
 }
 
@@ -72,8 +77,16 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token, authMethod := h.extractToken(r)
 
 	if token != "" {
+		if h.revoked.IsRevoked(token) {
+			log.WarnContext(r.Context(), "revoked token presented",
+				"path", r.URL.Path,
+				"remote_addr", r.RemoteAddr)
+			h.writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid credentials")
+			return
+		}
+
 		// Validate the JWT
-		claims, err := h.validateJWT(token)
+		claims, secretSigned, err := h.validateJWT(r.Context(), token)
 		if err != nil {
 			log.DebugContext(r.Context(), "token validation failed", "error", err, "auth_method", authMethod)
 			h.writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid credentials")
@@ -92,6 +105,16 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"requested_repo", repo,
 					"requested_actions", actions)
 			}
+		}
+
+		if secretSigned {
+			kind := jwtauth.KindRegistry
+			if isRegistryScoped(claims) {
+				kind = jwtauth.KindBuilder
+			}
+			sub, _ := claims["sub"].(string)
+			_, hasPermissions := claims["permissions"]
+			h.verifier.RecordSecretSigned(r, kind, sub, hasPermissions)
 		}
 
 		// Return the same token as a bearer token
@@ -159,25 +182,33 @@ func (h *TokenHandler) extractToken(r *http.Request) (string, string) {
 	return "", ""
 }
 
-// validateJWT parses and validates a JWT token.
-func (h *TokenHandler) validateJWT(tokenString string) (jwt.MapClaims, error) {
+// validateJWT parses and validates a JWT token, and reports whether it was
+// signed with the server's secret.
+func (h *TokenHandler) validateJWT(ctx context.Context, tokenString string) (jwt.MapClaims, bool, error) {
 	claims := jwt.MapClaims{}
-	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(h.jwtSecret), nil
-	})
+	token, err := h.verifier.ParseWithClaims(ctx, tokenString, claims)
 
 	if err != nil {
-		return nil, fmt.Errorf("parse token: %w", err)
+		return nil, false, fmt.Errorf("parse token: %w", err)
 	}
 
 	if !token.Valid {
-		return nil, fmt.Errorf("invalid token")
+		return nil, false, fmt.Errorf("invalid token")
 	}
 
-	return claims, nil
+	return claims, jwtauth.SecretSigned(token), nil
+}
+
+// isRegistryScoped reports whether claims are those of a registry-scoped
+// token: a nonempty repo_access or repos list, the test the registry's own
+// authentication applies before granting repository access.
+func isRegistryScoped(claims jwt.MapClaims) bool {
+	for _, claim := range []string{"repo_access", "repos"} {
+		if list, ok := claims[claim].([]any); ok && len(list) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // isScopeAllowed checks if the requested scope is allowed by the token claims.

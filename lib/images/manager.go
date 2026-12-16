@@ -55,7 +55,7 @@ type Manager interface {
 	// TotalImageBytes returns the total size of all ready images on disk.
 	// Used by the resource manager for disk capacity tracking.
 	TotalImageBytes(ctx context.Context) (int64, error)
-	// TotalOCICacheBytes returns the total size of the OCI layer cache.
+	// TotalOCICacheBytes returns the total size of the OCI and materialized layer caches.
 	// Used by the resource manager for disk capacity tracking.
 	TotalOCICacheBytes(ctx context.Context) (int64, error)
 	// WaitForReady blocks until the image identified by name reaches a terminal
@@ -75,12 +75,9 @@ type manager struct {
 	ociClient                  *ociClient
 	queue                      *queue.Queue
 	createMu                   sync.Mutex
-	diskUsageMu                sync.RWMutex
+	layers                     *layerStore
 	tagGenerations             map[string]uint64
 	requestedTags              map[string]string // newest pull's digest per requested tag
-	diskUsageLoaded            bool
-	readyImageBytes            int64
-	ociCacheBytes              int64
 	metrics                    *Metrics
 	inflightPulls              map[string]*inflightImagePull // keyed by digest
 	borrowedCredentialsTimeout time.Duration
@@ -98,8 +95,13 @@ func NewManager(p *paths.Paths, maxConcurrentBuilds int, meter metric.Meter) (Ma
 		return nil, fmt.Errorf("create oci client: %w", err)
 	}
 
+	if maxConcurrentBuilds < 1 {
+		maxConcurrentBuilds = 1
+	}
+	layers := newLayerStore(p, maxConcurrentBuilds)
 	m := &manager{
 		paths:                      p,
+		layers:                     layers,
 		ociClient:                  ociClient,
 		queue:                      queue.New(maxConcurrentBuilds),
 		inflightPulls:              make(map[string]*inflightImagePull),
@@ -108,6 +110,7 @@ func NewManager(p *paths.Paths, maxConcurrentBuilds int, meter metric.Meter) (Ma
 		tagGenerations:             make(map[string]uint64),
 		requestedTags:              make(map[string]string),
 	}
+	ociClient.reusableMachineLayers = m.reusableMacOSLayers
 
 	// Initialize metrics if meter is provided
 	if meter != nil {
@@ -171,6 +174,9 @@ func (m *manager) CreateImage(ctx context.Context, req CreateImageRequest) (*Ima
 	if err != nil {
 		return nil, err
 	}
+	if err := checkMachinePlatformHost(platform); err != nil {
+		return nil, err
+	}
 
 	// Parse and normalize
 	normalized, err := ParseNormalizedRef(req.Name)
@@ -205,6 +211,11 @@ func (m *manager) CreateImage(ctx context.Context, req CreateImageRequest) (*Ima
 		if err := validateDigestPlatform(req.Platform, platform, actual); err != nil {
 			return nil, err
 		}
+		// A digest names its platform, so a darwin image is refused here even when
+		// the request named none, instead of failing later in the worker.
+		if err := checkMachinePlatformHost(actual); err != nil {
+			return nil, err
+		}
 	} else {
 		// inspectManifestWithPlatform already classifies registry errors via
 		// ClassifyRegistryError, so just propagate with %w to keep the errors.Is chain.
@@ -217,6 +228,11 @@ func (m *manager) CreateImage(ctx context.Context, req CreateImageRequest) (*Ima
 	m.createMu.Lock()
 	defer m.createMu.Unlock()
 
+	if strings.TrimSpace(req.Platform) != "" {
+		if err := checkCachedMachinePlatform(m.paths, ref, platform); err != nil {
+			return nil, err
+		}
+	}
 	if img, found, err := m.reuseExistingImage(ref, req.Credentials, req.Tags); found || err != nil {
 		return img, err
 	}
@@ -503,22 +519,29 @@ func (m *manager) buildImage(ctx context.Context, ref *ResolvedRef, credentials 
 
 	m.updateStatusByDigest(ref, StatusConverting, nil, buildID)
 
-	diskPath := resolveImageLayout(m.paths, ref.Repository(), ref.DigestHex()).disk
+	layout := resolveImageLayout(m.paths, ref.Repository(), ref.DigestHex())
+	diskPath := layout.disk
 	// Keep the temporary filesystem beside its final path so finalization stays
 	// atomic even when system/builds and images are on different filesystems.
-	diskTempPath := diskPath + ".tmp-" + buildID
-	defer os.Remove(diskTempPath)
-	// Use default image format (erofs on Linux, ext4 on Darwin)
-	convertStart := time.Now()
-	diskSize, err := ExportRootfs(tempDir, diskTempPath, DefaultImageFormat)
-	m.recordImageBuildPhase(ctx, ref.Digest(), "filesystem_export", time.Since(convertStart), phaseStatus(err), "not_applicable")
+	staged, err := m.stageMacOSOutputs(ctx, ref.Digest(), tempDir, result, layout.dir, diskPath+".tmp-"+buildID, buildID)
+	defer staged.remove()
 	if err != nil {
-		m.updateStatusByDigest(ref, StatusFailed, fmt.Errorf("convert to %s: %w", DefaultImageFormat, err), buildID)
+		m.updateStatusByDigest(ref, StatusFailed, err, buildID)
 		return
+	}
+	if staged.macos == nil {
+		// Use default image format (erofs on Linux, ext4 on Darwin)
+		convertStart := time.Now()
+		staged.sizeBytes, err = ExportRootfs(tempDir, staged.disk, DefaultImageFormat)
+		m.recordImageBuildPhase(ctx, ref.Digest(), "filesystem_export", time.Since(convertStart), phaseStatus(err), "not_applicable")
+		if err != nil {
+			m.updateStatusByDigest(ref, StatusFailed, fmt.Errorf("convert to %s: %w", DefaultImageFormat, err), buildID)
+			return
+		}
 	}
 
 	finalizeStart := time.Now()
-	err = m.finalizeImage(ref, result, diskSize, buildID, diskTempPath)
+	err = m.finalizeImage(ref, result, buildID, staged)
 	m.recordImageBuildPhase(ctx, ref.Digest(), "finalize", time.Since(finalizeStart), phaseStatus(err), "not_applicable")
 	if err != nil {
 		if errors.Is(err, errStaleBuild) {
@@ -529,94 +552,6 @@ func (m *manager) buildImage(ctx context.Context, ref *ResolvedRef, credentials 
 	}
 
 	buildStatus = "success"
-}
-
-func (m *manager) finalizeImage(ref *ResolvedRef, result *pullResult, diskSize int64, buildID, diskTempPath string) error {
-	m.createMu.Lock()
-	defer m.createMu.Unlock()
-
-	layout := resolveImageLayout(m.paths, ref.Repository(), ref.DigestHex())
-
-	// Read current metadata to preserve request info and reject stale builds.
-	meta, err := readMetadataAt(layout)
-	if err != nil || meta.BuildID != buildID {
-		return errStaleBuild
-	}
-
-	// The pulled image config is the source of truth for the platform.
-	var requestedPlatform string
-	if meta.Request != nil {
-		requestedPlatform = meta.Request.Platform
-	}
-	actualPlatform, err := resolveManifestPlatform(result.Metadata, requestedPlatform)
-	if err != nil {
-		return err
-	}
-
-	modelPath := manifestModelPath(m.paths, layout, ref.DigestHex())
-	diskInstalled := false
-	modelWritten := false
-
-	if err := installAtomically(layout.disk, func(path string) error {
-		return os.Rename(diskTempPath, path)
-	}); err != nil {
-		return fmt.Errorf("install image disk: %w", err)
-	}
-	diskInstalled = true
-
-	// Persist the manifest content model beside the shared content so later
-	// stages can recompose the image from per-layer artifacts and GC can tell
-	// which OCI blobs are still referenced.
-	if result.Manifest != nil {
-		model := *result.Manifest
-		model.Platform = actualPlatform.String()
-		if err := writeManifestModelAt(modelPath, ref.DigestHex(), &model); err != nil {
-			return rollbackFinalization(layout, modelPath, diskInstalled, modelWritten, fmt.Errorf("write manifest model: %w", err))
-		}
-		modelWritten = true
-	}
-
-	meta.Status = StatusReady
-	meta.Error = nil
-	meta.Platform = actualPlatform.String()
-	meta.SizeBytes = diskSize
-	meta.Entrypoint = result.Metadata.Entrypoint
-	meta.Cmd = result.Metadata.Cmd
-	meta.Env = result.Metadata.Env
-	meta.Labels = result.Metadata.Labels
-	meta.WorkingDir = result.Metadata.WorkingDir
-
-	if err := writeMetadataFile(layout.metadata, meta); err != nil {
-		return rollbackFinalization(layout, modelPath, diskInstalled, modelWritten, fmt.Errorf("write final metadata: %w", err))
-	}
-
-	m.notifyReady(ref.DigestHex(), StatusReady, nil)
-	if !m.claimRequestedTags(ref, meta) {
-		m.cleanupUnclaimedImage(ref)
-	}
-	m.refreshDiskUsageTotals()
-	return nil
-}
-
-func manifestModelPath(p *paths.Paths, layout imageLayout, digestHex string) string {
-	if layout.content {
-		return p.ImageContentManifestModel(digestHex)
-	}
-	return filepath.Join(layout.dir, "manifest.json")
-}
-
-func rollbackFinalization(layout imageLayout, modelPath string, diskInstalled, modelWritten bool, cause error) error {
-	var rollbackErr error
-	if modelWritten {
-		rollbackErr = errors.Join(rollbackErr, os.Remove(modelPath))
-	}
-	if diskInstalled {
-		rollbackErr = errors.Join(rollbackErr, os.Remove(layout.disk))
-	}
-	if rollbackErr != nil {
-		return errors.Join(cause, fmt.Errorf("rollback finalization: %w", rollbackErr))
-	}
-	return cause
 }
 
 func phaseStatus(err error) string {
@@ -807,7 +742,7 @@ func (m *manager) deleteDigestImage(repository, digestHex string) error {
 		return err
 	}
 	m.clearRequestedDigest(digestHex)
-	m.refreshDiskUsageTotals()
+	m.layers.refreshDiskUsageTotals()
 	return nil
 }
 
@@ -841,22 +776,22 @@ func (m *manager) deleteTaggedImage(repository, tag string) error {
 	if err := removeDigestIfUnreferenced(m.paths, repository, digestHex, true); err != nil {
 		return fmt.Errorf("delete orphaned digest %s: %w", digestHex, err)
 	}
-	m.refreshDiskUsageTotals()
+	m.layers.refreshDiskUsageTotals()
 	return nil
 }
 
 // TotalImageBytes returns the total size of all ready images on disk.
 func (m *manager) TotalImageBytes(ctx context.Context) (int64, error) {
-	readyImageBytes, _, err := m.getDiskUsageTotals()
+	readyImageBytes, _, err := m.layers.getDiskUsageTotals(ctx)
 	if err != nil {
 		return 0, err
 	}
 	return readyImageBytes, nil
 }
 
-// TotalOCICacheBytes returns the total size of the OCI layer cache.
+// TotalOCICacheBytes returns the total size of the OCI and materialized layer caches.
 func (m *manager) TotalOCICacheBytes(ctx context.Context) (int64, error) {
-	_, ociCacheBytes, err := m.getDiskUsageTotals()
+	_, ociCacheBytes, err := m.layers.getDiskUsageTotals(ctx)
 	if err != nil {
 		return 0, err
 	}

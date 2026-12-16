@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -9,8 +10,12 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kernel/hypeman/lib/jwtauth"
+	"github.com/kernel/hypeman/lib/tokenrevocation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 const testJWTSecret = "test-secret-key"
@@ -33,7 +38,7 @@ func generateRegistryToken(t *testing.T, buildID string, repos []string, scope s
 }
 
 func TestTokenHandler_BasicAuth(t *testing.T) {
-	handler := NewTokenHandler(testJWTSecret)
+	handler := NewTokenHandler(newTestVerifier(t, testJWTSecret), nil)
 
 	t.Run("valid basic auth returns token", func(t *testing.T) {
 		registryToken := generateRegistryToken(t, "build-123", []string{"builds/build-123"}, "push", time.Hour)
@@ -68,7 +73,7 @@ func TestTokenHandler_BasicAuth(t *testing.T) {
 }
 
 func TestTokenHandler_BearerAuth(t *testing.T) {
-	handler := NewTokenHandler(testJWTSecret)
+	handler := NewTokenHandler(newTestVerifier(t, testJWTSecret), nil)
 
 	t.Run("valid bearer auth returns token", func(t *testing.T) {
 		registryToken := generateRegistryToken(t, "build-456", []string{"builds/build-456"}, "push", time.Hour)
@@ -89,7 +94,7 @@ func TestTokenHandler_BearerAuth(t *testing.T) {
 }
 
 func TestTokenHandler_ScopeValidation(t *testing.T) {
-	handler := NewTokenHandler(testJWTSecret)
+	handler := NewTokenHandler(newTestVerifier(t, testJWTSecret), nil)
 
 	t.Run("scope not in token still returns token for mirror fallback", func(t *testing.T) {
 		// Token allows builds/build-123, but request is for builds/other.
@@ -139,7 +144,7 @@ func TestTokenHandler_ScopeValidation(t *testing.T) {
 }
 
 func TestTokenHandler_NoAuth(t *testing.T) {
-	handler := NewTokenHandler(testJWTSecret)
+	handler := NewTokenHandler(newTestVerifier(t, testJWTSecret), nil)
 
 	t.Run("no auth returns 401", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v2/token?scope=repository:builds/build-123:push", nil)
@@ -171,7 +176,7 @@ func TestTokenHandler_NoAuth(t *testing.T) {
 }
 
 func TestTokenHandler_ExpiredToken(t *testing.T) {
-	handler := NewTokenHandler(testJWTSecret)
+	handler := NewTokenHandler(newTestVerifier(t, testJWTSecret), nil)
 
 	t.Run("expired token returns 401", func(t *testing.T) {
 		expiredToken := generateRegistryToken(t, "build-123", []string{"builds/build-123"}, "push", -time.Hour)
@@ -185,6 +190,20 @@ func TestTokenHandler_ExpiredToken(t *testing.T) {
 
 		assert.Equal(t, http.StatusUnauthorized, rr.Code)
 	})
+}
+
+func TestTokenHandler_RevokedToken(t *testing.T) {
+	revokedToken := generateRegistryToken(t, "build-123", []string{"builds/build-123"}, "push", time.Hour)
+	revoked, err := tokenrevocation.New([]string{tokenrevocation.Hash(revokedToken)})
+	require.NoError(t, err)
+	handler := NewTokenHandler(newTestVerifier(t, testJWTSecret), revoked)
+
+	req := httptest.NewRequest(http.MethodGet, "/v2/token?scope=repository:builds/build-123:push", nil)
+	req.Header.Set("Authorization", "Bearer "+revokedToken)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusUnauthorized, rr.Code)
 }
 
 func TestParseScope(t *testing.T) {
@@ -227,4 +246,60 @@ func TestParseScope(t *testing.T) {
 			assert.Equal(t, tt.expectedActions, actions)
 		})
 	}
+}
+
+func TestTokenHandler_RejectsEmptySecret(t *testing.T) {
+	forged, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "attacker",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte(""))
+	require.NoError(t, err)
+
+	handler := NewTokenHandler(&jwtauth.Verifier{}, nil)
+	_, _, err = handler.validateJWT(context.Background(), forged)
+	assert.Error(t, err)
+}
+
+func TestTokenHandler_RecordsSecretSignedCallers(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	verifier, err := jwtauth.NewVerifier(testJWTSecret, nil, provider.Meter("test"))
+	require.NoError(t, err)
+	callers, err := jwtauth.NewCallers(provider.Meter("test"), jwtauth.CallersConfig{Details: true})
+	require.NoError(t, err)
+	handler := NewTokenHandler(verifier.WithCallers(callers), nil)
+
+	user, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "ci", "exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte(testJWTSecret))
+	require.NoError(t, err)
+	for _, token := range []string{
+		generateRegistryToken(t, "build-123", []string{"builds/build-123"}, "push", time.Hour),
+		user,
+		// A build_id with no repository list is not a registry-scoped token.
+		generateRegistryToken(t, "build-456", nil, "", time.Hour),
+		"not-a-token",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v2/token", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	counts := map[string]int64{}
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != "hypeman_secret_token_requests_total" {
+				continue
+			}
+			for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints {
+				kind, _ := point.Attributes.Value("kind")
+				subject, _ := point.Attributes.Value("subject")
+				counts[kind.AsString()+"/"+subject.AsString()] = point.Value
+			}
+		}
+	}
+	assert.Equal(t, map[string]int64{"builder/builder-*": 1, "registry/ci": 1, "registry/builder-*": 1}, counts)
 }

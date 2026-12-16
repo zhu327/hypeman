@@ -3,6 +3,8 @@ package instances
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,11 +12,13 @@ import (
 	"time"
 
 	"github.com/kernel/hypeman/lib/devices"
+	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/paths"
 	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/connectivity"
 )
 
 const lifecycleNoopHypervisorType hypervisor.Type = "lifecycle-noop-test"
@@ -29,6 +33,18 @@ func init() {
 		}
 		return lifecycleNoopHypervisor{state: state.(hypervisor.VMState)}, nil
 	})
+	hypervisor.RegisterVsockDialerFactory(lifecycleNoopHypervisorType, func(socketPath string, _ int64) hypervisor.VsockDialer {
+		return lifecycleNoopVsockDialer{socketPath: socketPath}
+	})
+}
+
+type lifecycleNoopVsockDialer struct {
+	socketPath string
+}
+
+func (d lifecycleNoopVsockDialer) Key() string { return "lifecycle-noop:" + d.socketPath }
+func (d lifecycleNoopVsockDialer) DialVsock(context.Context, int) (net.Conn, error) {
+	return nil, errors.New("no guest-agent in lifecycle fixture")
 }
 
 type lifecycleNoopHypervisor struct {
@@ -108,7 +124,7 @@ func TestLifecycleNoopTransitionsReturnCurrentInstanceWithoutEvent(t *testing.T)
 			name:  "stop already stopped",
 			state: StateStopped,
 			action: func(ctx context.Context, m *manager, id string) (*Instance, error) {
-				return m.StopInstance(ctx, id)
+				return m.StopInstance(ctx, id, StopInstanceRequest{})
 			},
 		},
 	}
@@ -149,6 +165,31 @@ func TestLifecycleNoopStandbyWithOptionsStillRejectsStandbyInstance(t *testing.T
 	assertNoLifecycleEvent(t, events)
 }
 
+func TestDeleteWithoutVGPUDoesNotRewriteMetadata(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateStopped, time.Now().UTC())
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.Devices = []string{"dev-1"}
+	require.NoError(t, m.saveMetadata(meta))
+	before, err := os.Stat(m.paths.InstanceMetadata(id))
+	require.NoError(t, err)
+
+	deviceManager := &recordingDeviceManager{
+		onMarkDetached: func() {
+			during, err := os.Stat(m.paths.InstanceMetadata(id))
+			require.NoError(t, err)
+			// saveMetadata replaces the file, requiring free space even for deletion.
+			assert.True(t, os.SameFile(before, during), "delete without a vGPU must not rewrite metadata")
+		},
+	}
+	m.deviceManager = deviceManager
+
+	require.NoError(t, m.DeleteInstance(t.Context(), id))
+	assert.Equal(t, []string{"dev-1"}, deviceManager.detached)
+	_, err = m.loadMetadata(id)
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
 func TestDeletePersistsVGPUReleaseBeforeTeardown(t *testing.T) {
 	m, id := newLifecycleNoopManagerWithInstance(t, StateStopped, time.Now().UTC())
 	var persisted *metadata
@@ -177,25 +218,59 @@ func TestDeletePersistsVGPUReleaseBeforeTeardown(t *testing.T) {
 	assert.Equal(t, restartpolicy.BlockedReasonManualStop, persisted.RestartStatus.BlockedReason)
 }
 
-func TestDeleteContinuesTeardownAfterFailedVGPURelease(t *testing.T) {
-	m, id := newLifecycleNoopManagerWithInstance(t, StateStopped, time.Now().UTC())
-	deviceManager := &recordingDeviceManager{}
-	m.deviceManager = deviceManager
-	meta, err := m.loadMetadata(id)
-	require.NoError(t, err)
-	meta.GPUProfile = "NVIDIA L40S-2Q"
-	meta.GPUFramework = devices.VGPUFramework("future-framework")
-	meta.GPUDevicePath = "/sys/bus/pci/devices/0000:82:00.4"
-	meta.Devices = []string{"dev-1"}
-	require.NoError(t, m.saveMetadata(meta))
+func TestDeleteRetainsFailedVGPUReleaseForRetry(t *testing.T) {
+	releaseErr := errors.New("reset failed")
+	for _, reconcile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reconcile=%t", reconcile), func(t *testing.T) {
+			m, id := newLifecycleNoopManagerWithInstance(t, StateStopped, time.Now().UTC())
+			deviceManager := &recordingDeviceManager{}
+			m.deviceManager = deviceManager
+			m.destroyVGPU = func(context.Context, devices.VGPUAssignment) error { return releaseErr }
+			meta, err := m.loadMetadata(id)
+			require.NoError(t, err)
+			meta.RestartPolicy = &restartpolicy.Policy{Policy: restartpolicy.PolicyAlways}
+			meta.GPUProfile = "NVIDIA L40S-2Q"
+			meta.GPUFramework = devices.VGPUFrameworkVendorVFIO
+			meta.GPUDevicePath = "/sys/bus/pci/devices/0000:82:00.4"
+			meta.Devices = []string{"dev-1"}
+			require.NoError(t, m.saveMetadata(meta))
 
-	// The failed release must not block the rest of the teardown: devices
-	// are detached and the instance is fully deleted.
-	require.NoError(t, m.DeleteInstance(context.Background(), id))
-	assert.Equal(t, []string{"dev-1"}, deviceManager.detached)
+			require.ErrorIs(t, m.DeleteInstance(t.Context(), id), releaseErr)
+			assert.Empty(t, deviceManager.detached)
+			retained, err := m.loadMetadata(id)
+			require.NoError(t, err)
+			assert.Equal(t, meta.GPUDevicePath, retained.GPUDevicePath)
+			assert.Equal(t, meta.GPUFramework, retained.GPUFramework)
+			assert.Equal(t, restartpolicy.BlockedReasonManualStop, retained.RestartStatus.BlockedReason)
 
-	_, err = m.loadMetadata(id)
-	require.Error(t, err, "instance data must be deleted despite the failed release")
+			if reconcile {
+				// A new manager must be able to recover the claim from disk.
+				restarted := &manager{
+					paths:                m.paths,
+					destroyVGPU:          m.destroyVGPU,
+					reconcileVGPUDevices: func(context.Context, map[string]struct{}) error { return nil },
+				}
+				restarted.ReconcileVGPUs(t.Context())
+				retained, err = restarted.loadMetadata(id)
+				require.NoError(t, err)
+				assert.Equal(t, meta.GPUDevicePath, retained.GPUDevicePath)
+				restarted.destroyVGPU = func(context.Context, devices.VGPUAssignment) error { return nil }
+				restarted.ReconcileVGPUs(t.Context())
+				retained, err = restarted.loadMetadata(id)
+				require.NoError(t, err)
+				assert.Empty(t, retained.GPUDevicePath)
+				assert.Equal(t, restartpolicy.BlockedReasonManualStop, retained.RestartStatus.BlockedReason)
+			} else {
+				m.destroyVGPU = func(context.Context, devices.VGPUAssignment) error { return nil }
+			}
+			// In the reconcile case m.destroyVGPU still fails; the retried delete
+			// succeeds because the claim was already cleared on disk.
+			require.NoError(t, m.DeleteInstance(t.Context(), id))
+			assert.Equal(t, []string{"dev-1"}, deviceManager.detached)
+			_, err = m.loadMetadata(id)
+			require.ErrorIs(t, err, ErrNotFound)
+		})
+	}
 }
 
 // A stale release during start must be persisted immediately: if start fails
@@ -221,6 +296,41 @@ func TestStartPersistsStaleVGPUReleaseImmediately(t *testing.T) {
 	assert.Equal(t, "NVIDIA L40S-2Q", stored.GPUProfile, "profile is kept for the next start")
 }
 
+func TestStopInstanceRetiresPooledGuestConnection(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	// Bypass guest shutdown and readiness RPCs so their retry cleanup cannot
+	// evict the connection on behalf of terminal stop cleanup.
+	meta.SkipGuestAgent = true
+	meta.VsockSocket = m.paths.InstanceSocket(id, "noop.vsock")
+	require.NoError(t, m.saveMetadata(meta))
+
+	ctx := context.Background()
+	dialer, err := hypervisor.NewVsockDialer(meta.HypervisorType, meta.VsockSocket, meta.VsockCID)
+	require.NoError(t, err)
+	t.Cleanup(func() { guest.CloseConn(dialer.Key()) })
+	oldConn, err := guest.GetOrCreateConn(ctx, dialer)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = oldConn.Close() })
+	cachedConn, err := guest.GetOrCreateConn(ctx, dialer)
+	require.NoError(t, err)
+	require.Same(t, oldConn, cachedConn, "connection must be pooled before stop")
+
+	inst, err := m.StopInstance(ctx, id, StopInstanceRequest{})
+	require.NoError(t, err)
+	require.Equal(t, StateStopped, inst.State)
+
+	// Check the same key before any restart or RPC can recover a stale
+	// connection. GetOrCreateConn alone does not evict failed connections.
+	newConn, err := guest.GetOrCreateConn(ctx, dialer)
+	require.NoError(t, err)
+	require.NotSame(t, oldConn, newConn, "stop must evict the previous VM's pooled connection")
+	require.Eventually(t, func() bool {
+		return oldConn.GetState() == connectivity.Shutdown
+	}, time.Second, time.Millisecond, "stop must close the retired connection")
+}
+
 func TestStopStoppedInstanceLeavesVGPUForReconcile(t *testing.T) {
 	m, id := newLifecycleNoopManagerWithInstance(t, StateStopped, time.Now().UTC())
 	meta, err := m.loadMetadata(id)
@@ -232,7 +342,7 @@ func TestStopStoppedInstanceLeavesVGPUForReconcile(t *testing.T) {
 
 	// Stop on an already-stopped instance is a no-op for the assignment; the
 	// periodic reconcile retries the release.
-	inst, err := m.StopInstance(context.Background(), id)
+	inst, err := m.StopInstance(context.Background(), id, StopInstanceRequest{})
 	require.NoError(t, err)
 	require.NotNil(t, inst)
 	assert.Equal(t, StateStopped, inst.State)
